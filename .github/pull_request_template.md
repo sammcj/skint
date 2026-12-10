@@ -19,11 +19,12 @@
 - [ ] I have tested my changes locally
 - [ ] Tests pass (`make test`)
 - [ ] Code lints successfully (`make lint`)
+- [ ] Config schema or registry default changes bump `config.ConfigVersion` and add an upgrade step
 - [ ] Build completes without errors (`make build`)
 
 ## Documentation
 
-- [ ] I have updated relevant documentation
+- [ ] I have updated relevant documentation (README, `CHANGELOG.md`)
 
 ## Related Issues
 

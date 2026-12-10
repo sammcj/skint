@@ -9,10 +9,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# cancel in progress runs for the same branch
+# Only cancel superseded PR runs: cancelling a main run after bump-version has
+# pushed its tag would leave a tag with no release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   security-events: read
@@ -52,6 +53,8 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Extract Go version from go.mod
         id: go-version
@@ -80,7 +83,7 @@ jobs:
         run: make test
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: latest
 
@@ -88,8 +91,9 @@ jobs:
         env:
           GOOS: linux
           GOARCH: amd64
+          NEW_TAG: ${{ needs.bump-version.outputs.new_tag }}
         run: |
-          VERSION=$(.github/scripts/get-version.sh "${{ github.ref }}" "${{ needs.bump-version.outputs.new_tag }}")
+          VERSION=$(.github/scripts/get-version.sh "$GITHUB_REF" "$NEW_TAG")
           echo "Building version: $VERSION for linux/amd64"
           mkdir -p bin
           go build -v -o "bin/skint" \
@@ -111,6 +115,8 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Extract Go version from go.mod
         id: go-version
@@ -139,8 +145,9 @@ jobs:
         env:
           GOOS: linux
           GOARCH: arm64
+          NEW_TAG: ${{ needs.bump-version.outputs.new_tag }}
         run: |
-          VERSION=$(.github/scripts/get-version.sh "${{ github.ref }}" "${{ needs.bump-version.outputs.new_tag }}")
+          VERSION=$(.github/scripts/get-version.sh "$GITHUB_REF" "$NEW_TAG")
           echo "Building version: $VERSION for linux/arm64"
           mkdir -p bin
           go build -v -o "bin/skint" \
@@ -162,6 +169,8 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Extract Go version from go.mod
         id: go-version
@@ -193,8 +202,9 @@ jobs:
         env:
           GOOS: darwin
           GOARCH: arm64
+          NEW_TAG: ${{ needs.bump-version.outputs.new_tag }}
         run: |
-          VERSION=$(.github/scripts/get-version.sh "${{ github.ref }}" "${{ needs.bump-version.outputs.new_tag }}")
+          VERSION=$(.github/scripts/get-version.sh "$GITHUB_REF" "$NEW_TAG")
           echo "Building version: $VERSION for darwin/arm64"
           mkdir -p bin
           go build -v -o "bin/skint" \
@@ -220,6 +230,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download build artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -234,21 +245,27 @@ jobs:
           cp artifacts/skint-linux-arm64/skint release/skint-linux-arm64
           cp artifacts/skint-darwin-arm64/skint release/skint-darwin-arm64
           chmod +x release/*
-          ls -la release/
+          (cd release && sha256sum skint-* > SHA256SUMS)
+          cat release/SHA256SUMS
 
       - name: Get version
         id: get_version
+        env:
+          NEW_TAG: ${{ needs.bump-version.outputs.new_tag }}
         run: |
-          VERSION=$(.github/scripts/get-version.sh "${{ github.ref }}" "${{ needs.bump-version.outputs.new_tag }}")
+          VERSION=$(.github/scripts/get-version.sh "$GITHUB_REF" "$NEW_TAG")
           echo "Using version: $VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog
         id: changelog
+        # Commit messages are untrusted: pass them through env rather than an expression in the script.
+        env:
+          BUMP_CHANGELOG: ${{ needs.bump-version.outputs.changelog }}
         run: |
-          if [[ "${{ github.ref }}" == "refs/heads/main" && "${{ needs.bump-version.outputs.changelog }}" != "" ]]; then
-            CHANGELOG="${{ needs.bump-version.outputs.changelog }}"
+          if [[ "$GITHUB_REF" == "refs/heads/main" && -n "$BUMP_CHANGELOG" ]]; then
+            CHANGELOG="$BUMP_CHANGELOG"
           else
             PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
             if [ -z "$PREVIOUS_TAG" ]; then
@@ -258,10 +275,12 @@ jobs:
             fi
           fi
 
+          # Random delimiter so a commit message can't end the value early.
+          delim="EOF_$(openssl rand -hex 16)"
           {
-            echo "CHANGELOG<<EOF"
+            echo "CHANGELOG<<$delim"
             echo "$CHANGELOG"
-            echo "EOF"
+            echo "$delim"
           } >> "$GITHUB_ENV"
 
       - name: Create Release
@@ -281,9 +300,18 @@ jobs:
             go install github.com/sammcj/skint@HEAD
             ```
 
+            ### Install script
+
+            Downloads the binary for your platform to `~/.local/bin` and verifies it against `SHA256SUMS`:
+
+            ```shell
+            curl -fsSL https://raw.githubusercontent.com/sammcj/skint/main/scripts/install.sh -o install.sh
+            bash install.sh
+            ```
+
             ### Download pre-built binaries
 
-            1. Download the binary for your platform:
+            1. Download the binary for your platform and check it against `SHA256SUMS` (`shasum -a 256 -c SHA256SUMS --ignore-missing`):
 
             - **Linux AMD64**: `skint-linux-amd64`
             - **Linux ARM64**: `skint-linux-arm64`
@@ -301,6 +329,7 @@ jobs:
             release/skint-linux-amd64
             release/skint-linux-arm64
             release/skint-darwin-arm64
+            release/SHA256SUMS
           draft: false
           prerelease: false
           tag_name: ${{ github.ref == 'refs/heads/main' && needs.bump-version.outputs.new_tag || github.ref }}

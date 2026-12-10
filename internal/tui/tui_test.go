@@ -3,7 +3,6 @@ package tui
 import (
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/models"
 	"github.com/sammcj/skint/internal/providers"
@@ -20,11 +19,13 @@ func newAPIKeyScreenModel() *Model {
 }
 
 // TestModelsFetchedOpensPickerOnModelField is the positive control: results for
-// the current fetch, still focused on the model field, open the picker.
+// the current fetch, asked for with Enter and still focused on the model
+// field, open the picker.
 func TestModelsFetchedOpensPickerOnModelField(t *testing.T) {
 	m := newAPIKeyScreenModel()
 	_ = m.triggerModelFetch() // bumps generation; the returned network cmd is not run
 	gen := m.fetchGeneration
+	press(m, "enter") // asks for the picker while the fetch is in flight
 
 	model, _ := m.Update(modelsFetchedMsg{
 		models:     []models.ModelInfo{{ID: "glm-5"}},
@@ -45,7 +46,9 @@ func TestModelsFetchedDoesNotOpenPickerOffModelField(t *testing.T) {
 	_ = m.triggerModelFetch()
 	gen := m.fetchGeneration
 
-	// User tabs to the API key field before the fetch completes.
+	// User asks for the picker, then moves to the API key field before the
+	// fetch completes.
+	press(m, "enter")
 	m.inputFocus = 0
 
 	model, _ := m.Update(modelsFetchedMsg{
@@ -92,7 +95,7 @@ func TestCustomProviderFlowClearsStaleSelection(t *testing.T) {
 	m.selectedProvider = &providers.Definition{Name: "zai"}
 
 	// Press 'c' on the main screen to add a custom provider.
-	model, _ := m.updateMainScreen(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	model, _ := m.updateMainScreen(keyMsg("c"))
 	m = model.(*Model)
 
 	if m.screen != ScreenCustomProvider {
@@ -106,7 +109,6 @@ func TestCustomProviderFlowClearsStaleSelection(t *testing.T) {
 	m.customProviderName = "mycustom"
 	m.customProviderURL = "https://api.example.com"
 	m.customProviderModel = "some-model"
-	m.customProviderAPIType = config.APITypeAnthropic
 
 	model, _ = m.submitCustomProvider()
 	m = model.(*Model)

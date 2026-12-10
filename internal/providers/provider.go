@@ -2,6 +2,7 @@ package providers
 
 import (
 	"fmt"
+	"maps"
 	"sync"
 
 	"github.com/sammcj/skint/internal/config"
@@ -43,8 +44,41 @@ type Provider interface {
 	Validate() error
 }
 
-// baseProvider contains common provider functionality
-type baseProvider struct {
+// OpenRouterBaseURL is used for OpenRouter providers without a base_url.
+const OpenRouterBaseURL = "https://openrouter.ai/api"
+
+// PlaceholderToken is sent to third-party endpoints that have no API key.
+// Without any credential Claude Code falls back to the claude.ai login and
+// sends its OAuth token to ANTHROPIC_BASE_URL.
+const PlaceholderToken = "skint-no-key"
+
+// TierEnvVars maps each config.ModelTiers entry to the Claude Code variable
+// that selects its model. All but the subagent tier also accept a "_NAME"
+// suffixed variable for the /model picker label.
+var TierEnvVars = map[string]string{
+	config.TierOpus:     "ANTHROPIC_DEFAULT_OPUS_MODEL",
+	config.TierSonnet:   "ANTHROPIC_DEFAULT_SONNET_MODEL",
+	config.TierHaiku:    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	config.TierFable:    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+	config.TierSubagent: "CLAUDE_CODE_SUBAGENT_MODEL",
+}
+
+// ManagedEnvVars lists every variable GetEnvVars derives from provider
+// settings (per-provider env extras aside).
+func ManagedEnvVars() []string {
+	vars := []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"}
+	for _, tier := range config.ModelTiers {
+		vars = append(vars, TierEnvVars[tier])
+		if tier != config.TierSubagent {
+			vars = append(vars, TierEnvVars[tier]+"_NAME")
+		}
+	}
+	return vars
+}
+
+// provider implements Provider for every provider type. All of them talk the
+// Anthropic Messages API; they differ only in configuration.
+type provider struct {
 	name          string
 	displayName   string
 	description   string
@@ -53,50 +87,36 @@ type baseProvider struct {
 	apiKey        string
 	model         string
 	modelMappings map[string]string
+	modelNames    map[string]string
+	env           map[string]string
 	needsAPIKey   bool
-	keyEnvVar     string // env var name for API key (default: ANTHROPIC_AUTH_TOKEN)
+	keyEnvVar     string // env var for the API key (default ANTHROPIC_AUTH_TOKEN)
 }
 
-func (p *baseProvider) Name() string {
-	return p.name
-}
+func (p *provider) Name() string { return p.name }
 
-func (p *baseProvider) DisplayName() string {
+func (p *provider) DisplayName() string {
 	if p.displayName != "" {
 		return p.displayName
 	}
 	return p.name
 }
 
-func (p *baseProvider) Description() string {
-	return p.description
-}
+func (p *provider) Description() string  { return p.description }
+func (p *provider) Type() string         { return p.providerType }
+func (p *provider) GetAPIKey() string    { return p.apiKey }
+func (p *provider) SetAPIKey(key string) { p.apiKey = key }
+func (p *provider) NeedsAPIKey() bool    { return p.needsAPIKey }
+func (p *provider) GetModel() string     { return p.model }
 
-func (p *baseProvider) Type() string {
-	return p.providerType
-}
-
-func (p *baseProvider) BaseURL() string {
+func (p *provider) BaseURL() string {
+	if p.baseURL == "" && p.providerType == config.ProviderTypeOpenRouter {
+		return OpenRouterBaseURL
+	}
 	return p.baseURL
 }
 
-func (p *baseProvider) GetAPIKey() string {
-	return p.apiKey
-}
-
-func (p *baseProvider) SetAPIKey(key string) {
-	p.apiKey = key
-}
-
-func (p *baseProvider) NeedsAPIKey() bool {
-	return p.needsAPIKey
-}
-
-func (p *baseProvider) GetModel() string {
-	return p.model
-}
-
-func (p *baseProvider) Validate() error {
+func (p *provider) Validate() error {
 	if p.name == "" {
 		return fmt.Errorf("provider name is required")
 	}
@@ -106,183 +126,91 @@ func (p *baseProvider) Validate() error {
 	return nil
 }
 
-// BuiltinProvider is a standard cloud provider with API key
-type BuiltinProvider struct {
-	baseProvider
-}
-
-// GetEnvVars returns the environment variables for Claude
-func (p *BuiltinProvider) GetEnvVars() map[string]string {
+// GetEnvVars returns the environment variables Claude Code needs for this provider.
+// Empty values mean "must be unset", so a key from the user's shell can't leak
+// to a third-party endpoint.
+func (p *provider) GetEnvVars() map[string]string {
 	env := make(map[string]string)
 
-	if p.baseURL != "" {
-		env["ANTHROPIC_BASE_URL"] = p.baseURL
+	baseURL := p.BaseURL()
+	if baseURL != "" {
+		env["ANTHROPIC_BASE_URL"] = baseURL
 	}
 
-	if p.apiKey != "" {
-		envVar := "ANTHROPIC_AUTH_TOKEN"
-		if p.keyEnvVar != "" {
-			envVar = p.keyEnvVar
+	key := p.apiKey
+	if key == "" && baseURL != "" {
+		key = PlaceholderToken
+	}
+	if key != "" {
+		keyVar, otherVar := "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"
+		if p.keyEnvVar == "ANTHROPIC_API_KEY" {
+			keyVar, otherVar = otherVar, keyVar
 		}
-		env[envVar] = p.apiKey
-
-		// Clear the other key var to avoid conflicts
-		if envVar == "ANTHROPIC_API_KEY" {
-			env["ANTHROPIC_AUTH_TOKEN"] = ""
-		} else {
-			env["ANTHROPIC_API_KEY"] = ""
-		}
+		env[keyVar] = key
+		env[otherVar] = ""
 	}
 
 	if p.model != "" {
 		env["ANTHROPIC_MODEL"] = p.model
 	}
 
-	// Add model mappings
-	for tier, model := range p.modelMappings {
-		switch tier {
-		case "haiku":
-			env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
-		case "sonnet":
-			env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
-		case "opus":
-			env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
-		case "small":
-			env["ANTHROPIC_SMALL_FAST_MODEL"] = model
+	// With a third-party endpoint, unmapped tiers (background Haiku calls,
+	// Fable) fall back to the main model, so configuring one model covers
+	// every tier and Claude Code never asks for a claude-* ID the endpoint may
+	// not serve. The subagent tier stays unset unless mapped: each subagent
+	// then uses its own model (a tier alias, resolved through the vars above,
+	// or the main session's). A tier mapped to "" is left unset.
+	fillTiers := baseURL != ""
+	for _, tier := range config.ModelTiers {
+		model, mapped := p.modelMappings[tier]
+		if !mapped && fillTiers && tier != config.TierSubagent {
+			model = p.model
+		}
+		if model != "" {
+			env[TierEnvVars[tier]] = model
+		}
+	}
+	for tier, name := range p.modelNames {
+		if v, ok := TierEnvVars[tier]; ok && tier != config.TierSubagent {
+			env[v+"_NAME"] = name
 		}
 	}
 
-	return env
-}
-
-// OpenRouterProvider is an OpenRouter model provider
-type OpenRouterProvider struct {
-	baseProvider
-}
-
-// GetEnvVars returns the environment variables for Claude with OpenRouter
-func (p *OpenRouterProvider) GetEnvVars() map[string]string {
-	env := make(map[string]string)
-
-	// OpenRouter uses native Anthropic API format
-	env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
-	env["ANTHROPIC_AUTH_TOKEN"] = p.apiKey
-	// ANTHROPIC_API_KEY must be explicitly set to empty so Claude Code doesn't
-	// use a real Anthropic key from the user's environment, which would bypass
-	// the OpenRouter proxy.
-	env["ANTHROPIC_API_KEY"] = ""
-
-	// Override all model tiers to use the selected model
-	if p.model != "" {
-		env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = p.model
-		env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = p.model
-		env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = p.model
-		env["ANTHROPIC_SMALL_FAST_MODEL"] = p.model
-	}
-
-	return env
-}
-
-// LocalProvider is a local model provider (Ollama, LM Studio, etc.)
-type LocalProvider struct {
-	baseProvider
-	authToken string
-}
-
-// GetEnvVars returns the environment variables for local providers
-func (p *LocalProvider) GetEnvVars() map[string]string {
-	env := make(map[string]string)
-
-	env["ANTHROPIC_BASE_URL"] = p.baseURL
-
-	// Always clear API key vars for local providers to prevent leaking
-	// a real Anthropic key from the environment
-	if p.authToken != "" {
-		env["ANTHROPIC_AUTH_TOKEN"] = p.authToken
-	} else {
-		env["ANTHROPIC_AUTH_TOKEN"] = ""
-	}
-	env["ANTHROPIC_API_KEY"] = ""
-
-	if p.model != "" {
-		env["ANTHROPIC_MODEL"] = p.model
-	}
-
-	return env
-}
-
-// CustomProvider is a user-defined custom provider
-type CustomProvider struct {
-	baseProvider
-	apiType string
-}
-
-// GetEnvVars returns the environment variables for custom providers
-func (p *CustomProvider) GetEnvVars() map[string]string {
-	env := make(map[string]string)
-
-	switch p.apiType {
-	case config.APITypeOpenAI:
-		// OpenAI-compatible endpoint
-		if p.baseURL != "" {
-			env["OPENAI_BASE_URL"] = p.baseURL
-		}
-		if p.apiKey != "" {
-			env["OPENAI_API_KEY"] = p.apiKey
-		}
-		if p.model != "" {
-			env["OPENAI_MODEL"] = p.model
-		}
-	default:
-		// Anthropic-compatible endpoint (default)
-		if p.baseURL != "" {
-			env["ANTHROPIC_BASE_URL"] = p.baseURL
-		}
-		if p.apiKey != "" {
-			env["ANTHROPIC_AUTH_TOKEN"] = p.apiKey
-		}
-		if p.model != "" {
-			env["ANTHROPIC_MODEL"] = p.model
-		}
-	}
-
+	maps.Copy(env, p.env)
 	return env
 }
 
 // FromConfig creates a Provider from a config.Provider.
-// Returns an error if the provider type is unknown.
+// Returns an error if the provider type is unknown or can't be used by Claude Code.
 func FromConfig(cp *config.Provider) (Provider, error) {
-	bp := baseProvider{
+	switch cp.Type {
+	case config.ProviderTypeBuiltin, config.ProviderTypeOpenRouter, config.ProviderTypeLocal, config.ProviderTypeCustom:
+	default:
+		return nil, fmt.Errorf("unknown provider type: %s", cp.Type)
+	}
+	if cp.Type == config.ProviderTypeCustom && cp.APIType == config.APITypeOpenAI {
+		return nil, fmt.Errorf("provider %s uses an OpenAI-compatible endpoint, which Claude Code can't use: point base_url at an Anthropic Messages API endpoint (e.g. a LiteLLM proxy) and set api_type: anthropic", cp.Name)
+	}
+
+	apiKey := cp.GetAPIKey()
+	if cp.Type == config.ProviderTypeLocal && apiKey == "" {
+		apiKey = cp.AuthToken
+	}
+
+	return &provider{
 		name:          cp.Name,
 		displayName:   cp.DisplayName,
 		description:   cp.Description,
 		providerType:  cp.Type,
 		baseURL:       cp.BaseURL,
-		apiKey:        cp.GetAPIKey(),
+		apiKey:        apiKey,
 		model:         cp.EffectiveModel(),
 		modelMappings: cp.ModelMappings,
+		modelNames:    cp.ModelNames,
+		env:           cp.Env,
 		needsAPIKey:   cp.NeedsAPIKey(),
 		keyEnvVar:     cp.KeyEnvVar,
-	}
-
-	switch cp.Type {
-	case config.ProviderTypeBuiltin:
-		return &BuiltinProvider{baseProvider: bp}, nil
-	case config.ProviderTypeOpenRouter:
-		return &OpenRouterProvider{baseProvider: bp}, nil
-	case config.ProviderTypeLocal:
-		return &LocalProvider{
-			baseProvider: bp,
-			authToken:    cp.AuthToken,
-		}, nil
-	case config.ProviderTypeCustom:
-		return &CustomProvider{
-			baseProvider: bp,
-			apiType:      cp.APIType,
-		}, nil
-	default:
-		return nil, fmt.Errorf("unknown provider type: %s", cp.Type)
-	}
+	}, nil
 }
 
 // Registry contains all built-in provider definitions
@@ -302,7 +230,22 @@ type Definition struct {
 	AuthToken     string // For local providers
 	KeyVar        string // Environment variable name for API key
 	KeyEnvVar     string // env var name to set for Claude (default: ANTHROPIC_AUTH_TOKEN)
-	APIType       string // For custom providers: "anthropic" or "openai"
+}
+
+// ToConfig returns a new config.Provider populated from the definition. Maps
+// are cloned so callers can't mutate the shared registry.
+func (d *Definition) ToConfig() *config.Provider {
+	return &config.Provider{
+		Name:          d.Name,
+		Type:          d.Type,
+		DisplayName:   d.DisplayName,
+		Description:   d.Description,
+		BaseURL:       d.BaseURL,
+		DefaultModel:  d.DefaultModel,
+		ModelMappings: maps.Clone(d.ModelMappings),
+		AuthToken:     d.AuthToken,
+		KeyEnvVar:     d.KeyEnvVar,
+	}
 }
 
 var (
@@ -380,65 +323,56 @@ func (r *Registry) registerBuiltins() {
 			DisplayName: "OpenRouter",
 			Description: "OpenRouter API gateway (access multiple models)",
 			Type:        config.ProviderTypeOpenRouter,
-			BaseURL:     "https://openrouter.ai/api",
+			BaseURL:     OpenRouterBaseURL,
 			KeyVar:      "OPENROUTER_API_KEY",
 		},
 		{
 			Name:          "zai",
 			DisplayName:   "Z.AI",
-			Description:   "Z.AI International (GLM-5)",
+			Description:   "Z.AI International (GLM-5.4)",
 			Type:          config.ProviderTypeBuiltin,
 			BaseURL:       "https://api.z.ai/api/anthropic",
-			DefaultModel:  "glm-5",
-			ModelMappings: map[string]string{"haiku": "glm-5", "sonnet": "glm-5", "opus": "glm-5"},
+			DefaultModel:  "glm-5.4[1m]",
+			ModelMappings: map[string]string{config.TierHaiku: "glm-5.3-flash[1m]"},
 			KeyVar:        "ZAI_API_KEY",
 		},
 		{
 			Name:         "minimax",
 			DisplayName:  "MiniMax",
-			Description:  "MiniMax International (M2.5)",
+			Description:  "MiniMax International (M4)",
 			Type:         config.ProviderTypeBuiltin,
 			BaseURL:      "https://api.minimax.io/anthropic",
-			DefaultModel: "MiniMax-M2.5",
+			DefaultModel: "MiniMax-M4[1m]",
 			KeyVar:       "MINIMAX_API_KEY",
 		},
 		{
-			Name:          "kimi",
-			DisplayName:   "Kimi",
-			Description:   "Kimi K2.5",
-			Type:          config.ProviderTypeBuiltin,
-			BaseURL:       "https://api.kimi.com/coding/",
-			DefaultModel:  "kimi-k2.5",
-			ModelMappings: map[string]string{"small": "kimi-k2.5"},
-			KeyVar:        "KIMI_API_KEY",
+			Name:         "kimi",
+			DisplayName:  "Kimi Code",
+			Description:  "Kimi Code (K3.1 Pro)",
+			Type:         config.ProviderTypeBuiltin,
+			BaseURL:      "https://api.kimi.ai/coding/",
+			DefaultModel: "k3.1-pro",
+			KeyVar:       "KIMI_API_KEY",
+			KeyEnvVar:    "ANTHROPIC_API_KEY",
 		},
 		{
 			Name:         "moonshot",
 			DisplayName:  "Moonshot AI",
-			Description:  "Moonshot AI (Kimi K2.5)",
+			Description:  "Moonshot AI (Kimi K3)",
 			Type:         config.ProviderTypeBuiltin,
 			BaseURL:      "https://api.moonshot.ai/anthropic",
-			DefaultModel: "kimi-k2.5",
+			DefaultModel: "kimi-k3[1m]",
 			KeyVar:       "MOONSHOT_API_KEY",
 		},
 		{
 			Name:          "deepseek",
 			DisplayName:   "DeepSeek",
-			Description:   "DeepSeek Chat",
+			Description:   "DeepSeek (Flash)",
 			Type:          config.ProviderTypeBuiltin,
 			BaseURL:       "https://api.deepseek.com/anthropic",
-			DefaultModel:  "deepseek-chat",
-			ModelMappings: map[string]string{"small": "deepseek-chat"},
+			DefaultModel:  "deepseek-flash[1m]",
+			ModelMappings: map[string]string{config.TierHaiku: "deepseek-flash", config.TierSubagent: "deepseek-flash"},
 			KeyVar:        "DEEPSEEK_API_KEY",
-		},
-		{
-			Name:        "nvidia",
-			DisplayName: "NVIDIA NIM",
-			Description: "NVIDIA NIM API (OpenAI-compatible)",
-			Type:        config.ProviderTypeCustom,
-			APIType:     config.APITypeOpenAI,
-			BaseURL:     "https://integrate.api.nvidia.com/v1",
-			KeyVar:      "NVIDIA_API_KEY",
 		},
 		{
 			Name:        "ollama",
@@ -461,7 +395,7 @@ func (r *Registry) registerBuiltins() {
 			DisplayName: "llama.cpp",
 			Description: "llama.cpp local server",
 			Type:        config.ProviderTypeLocal,
-			BaseURL:     "http://localhost:8000",
+			BaseURL:     "http://localhost:9931",
 		},
 	}
 
@@ -477,20 +411,7 @@ func (r *Registry) CreateProvider(name string, apiKey string) (Provider, error) 
 		return nil, fmt.Errorf("unknown provider: %s", name)
 	}
 
-	cp := &config.Provider{
-		Name:          def.Name,
-		Type:          def.Type,
-		DisplayName:   def.DisplayName,
-		Description:   def.Description,
-		BaseURL:       def.BaseURL,
-		DefaultModel:  def.DefaultModel,
-		ModelMappings: def.ModelMappings,
-		AuthToken:     def.AuthToken,
-		KeyEnvVar:     def.KeyEnvVar,
-		APIType:       def.APIType,
-	}
-
-	provider, err := FromConfig(cp)
+	provider, err := FromConfig(def.ToConfig())
 	if err != nil {
 		return nil, err
 	}

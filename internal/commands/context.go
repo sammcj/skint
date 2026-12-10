@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/launcher"
@@ -91,18 +92,7 @@ func (cc *CmdContext) ResolveProvider(name string) (*config.Provider, error) {
 			return nil, fmt.Errorf("unknown provider: %s. Run 'skint list' to see available providers", name)
 		}
 
-		p = &config.Provider{
-			Name:          def.Name,
-			Type:          def.Type,
-			DisplayName:   def.DisplayName,
-			Description:   def.Description,
-			BaseURL:       def.BaseURL,
-			DefaultModel:  def.DefaultModel,
-			ModelMappings: def.ModelMappings,
-			AuthToken:     def.AuthToken,
-			KeyEnvVar:     def.KeyEnvVar,
-			APIType:       def.APIType,
-		}
+		p = def.ToConfig()
 
 		// For non-local providers, try to load a stored key
 		if def.Type != config.ProviderTypeLocal && def.KeyVar != "" {
@@ -119,8 +109,9 @@ func (cc *CmdContext) ResolveProvider(name string) (*config.Provider, error) {
 		}
 	}
 
-	// Load API key if needed and not already loaded
-	if p.NeedsAPIKey() && p.GetAPIKey() == "" && p.APIKeyRef != "" {
+	// Load a referenced key whether or not the type requires one: custom and
+	// local providers may still be authenticated.
+	if p.GetAPIKey() == "" && p.APIKeyRef != "" {
 		key, err := cc.SecretsMgr.RetrieveByReference(p.APIKeyRef)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load API key for %s: %w", name, err)
@@ -148,6 +139,20 @@ func (cc *CmdContext) LoadProviderKeys() {
 
 		p.SetResolvedAPIKey(key)
 	}
+}
+
+// claudeArgs returns the arguments for claude: configured claude_args, then
+// the --resume/--continue passthrough flags, then any trailing args.
+func (cc *CmdContext) claudeArgs(trailing []string) []string {
+	return slices.Concat(cc.Cfg.ClaudeArgs, cc.ClaudeExtraArgs, trailing)
+}
+
+// binDir returns --bin-dir when given, otherwise config.GetBinDir.
+func (cc *CmdContext) binDir() (string, error) {
+	if cc.BinDir != "" {
+		return cc.BinDir, nil
+	}
+	return config.GetBinDir()
 }
 
 // CfgFileExists checks if the config file exists.
@@ -229,8 +234,7 @@ func (cc *CmdContext) LaunchClaude(providerName string) error {
 		return err
 	}
 
-	args := append([]string{}, cc.Cfg.ClaudeArgs...)
-	args = append(args, cc.ClaudeExtraArgs...)
+	args := cc.claudeArgs(nil)
 
 	if providerName == "" {
 		// Native: launch claude without provider env vars

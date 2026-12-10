@@ -1,6 +1,9 @@
 package ui
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMaskKey(t *testing.T) {
 	tests := []struct {
@@ -23,5 +26,24 @@ func TestMaskKey(t *testing.T) {
 				t.Errorf("MaskKey(%q) = %q, want %q", tc.key, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadPhraseMatchesWholeLine(t *testing.T) {
+	tests := []struct {
+		input string
+		want  bool
+	}{
+		{"delete skint\n", true},
+		{"  delete skint  \n", true},
+		{"delete skint", true}, // EOF without newline
+		{"delete\n", false},
+		{"delete skint now\n", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		if got := readPhrase(strings.NewReader(tc.input), "delete skint"); got != tc.want {
+			t.Errorf("readPhrase(%q) = %v, want %v", tc.input, got, tc.want)
+		}
 	}
 }

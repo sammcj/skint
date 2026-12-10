@@ -16,131 +16,145 @@ func NewTestCmd() *cobra.Command {
 		Use:   "test [provider]",
 		Short: "Test provider connectivity",
 		Long: `Test connectivity to LLM providers by making HTTP requests
-to their API endpoints.`,
+to their API endpoints. Exits non-zero if any tested provider is
+unreachable or missing its API key.`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: runTest,
 	}
 }
 
+// Test outcomes.
+const (
+	testReachable     = "reachable"
+	testUnreachable   = "unreachable"
+	testNotConfigured = "not configured"
+	testSkipped       = "skipped"
+)
+
+type testResult struct {
+	status     string
+	statusCode int
+	errMsg     string
+}
+
+func (r testResult) failed() bool {
+	return r.status == testUnreachable || r.status == testNotConfigured
+}
+
 func runTest(cmd *cobra.Command, args []string) error {
 	cc := GetContext(cmd)
-	var providersToTest []*config.Provider
-
+	providersToTest := cc.Cfg.Providers
 	if len(args) > 0 {
-		// Test specific provider
 		p := cc.Cfg.GetProvider(args[0])
 		if p == nil {
 			return fmt.Errorf("provider not found: %s", args[0])
 		}
 		providersToTest = []*config.Provider{p}
-	} else {
-		// Test all configured providers
-		providersToTest = cc.Cfg.Providers
 	}
 
 	if len(providersToTest) == 0 {
+		if cc.Cfg.OutputFormat == config.FormatJSON {
+			return cc.Output(map[string]any{"results": []any{}})
+		}
 		ui.Warning("No providers to test")
 		return nil
 	}
 
-	// JSON output
-	if cc.Cfg.OutputFormat == config.FormatJSON {
-		results := make([]map[string]any, 0, len(providersToTest))
+	if cc.Cfg.OutputFormat == config.FormatHuman {
+		fmt.Println()
+		ui.Log("%s", ui.Bold("Testing Providers"))
+		ui.Separator(40)
+	}
 
-		for _, p := range providersToTest {
-			result := testProvider(p)
+	results := make([]map[string]any, 0, len(providersToTest))
+	counts := map[string]int{}
+	for _, p := range providersToTest {
+		r := checkProvider(p)
+		counts[r.status]++
+		switch cc.Cfg.OutputFormat {
+		case config.FormatJSON:
 			results = append(results, map[string]any{
 				"name":        p.Name,
-				"reachable":   result.reachable,
-				"status_code": result.statusCode,
-				"error":       result.errMsg,
+				"status":      r.status,
+				"reachable":   r.status == testReachable,
+				"status_code": r.statusCode,
+				"error":       r.errMsg,
 			})
-		}
-
-		return cc.Output(map[string]any{"results": results})
-	}
-
-	// Plain output
-	if cc.Cfg.OutputFormat == config.FormatPlain {
-		for _, p := range providersToTest {
-			result := testProvider(p)
+		case config.FormatPlain:
 			status := "ok"
-			if !result.reachable {
+			if r.failed() {
 				status = "fail"
+			} else if r.status == testSkipped {
+				status = "skipped"
 			}
 			fmt.Printf("%s: %s\n", p.Name, status)
-		}
-		return nil
-	}
-
-	// Human-readable output
-	fmt.Println()
-	ui.Log("%s", ui.Bold("Testing Providers"))
-	ui.Separator(40)
-
-	ok, fail, skip := 0, 0, 0
-
-	for _, p := range providersToTest {
-		// Check if configured
-		if p.NeedsAPIKey() && p.GetAPIKey() == "" {
-			fmt.Printf("  Testing %-15s %s\n", p.Name, ui.Yellow("not configured"))
-			fail++
-			continue
-		}
-
-		// Get test URL
-		if p.BaseURL == "" {
-			// Native provider
-			if p.Type == config.ProviderTypeBuiltin && p.Name == "native" {
-				// testProvider will use the default Anthropic URL
-			} else {
-				fmt.Printf("  Testing %-15s %s\n", p.Name, ui.DimString("skipped"))
-				skip++
-				continue
-			}
-		}
-
-		// Test connectivity
-		result := testProvider(p)
-
-		if result.reachable {
-			fmt.Printf("  Testing %-15s %s %s\n", p.Name, ui.Green(ui.Sym.OK+" reachable"), ui.DimString(fmt.Sprintf("(HTTP %d)", result.statusCode)))
-			ok++
-		} else {
-			if result.errMsg != "" {
-				fmt.Printf("  Testing %-15s %s (%s)\n", p.Name, ui.Red(ui.Sym.Error+" unreachable"), result.errMsg)
-			} else {
-				fmt.Printf("  Testing %-15s %s\n", p.Name, ui.Red(ui.Sym.Error+" unreachable"))
-			}
-			fail++
+		default:
+			printTestResult(p.Name, r)
 		}
 	}
 
-	fmt.Println()
-	ui.Log("Results: %s, %s", ui.Green(fmt.Sprintf("%d reachable", ok)), ui.Red(fmt.Sprintf("%d failed", fail)))
-	if skip > 0 {
-		ui.Dim(", %d skipped\n", skip)
+	if cc.Cfg.OutputFormat == config.FormatJSON {
+		if err := cc.Output(map[string]any{"results": results}); err != nil {
+			return err
+		}
+	}
+	if cc.Cfg.OutputFormat == config.FormatHuman {
+		fmt.Println()
+		ui.Log("Results: %s, %s, %d skipped",
+			ui.Green(fmt.Sprintf("%d reachable", counts[testReachable])),
+			ui.Red(fmt.Sprintf("%d failed", counts[testUnreachable]+counts[testNotConfigured])),
+			counts[testSkipped])
 	}
 
+	if failed := counts[testUnreachable] + counts[testNotConfigured]; failed > 0 {
+		return fmt.Errorf("%d of %d providers failed the connectivity test", failed, len(providersToTest))
+	}
 	return nil
 }
 
-type testResult struct {
-	reachable  bool
-	statusCode int
-	errMsg     string
-}
-
-func testProvider(p *config.Provider) testResult {
-	testURL := p.BaseURL
-	if testURL == "" {
-		if p.Type == config.ProviderTypeBuiltin && p.Name == "native" {
-			testURL = "https://api.anthropic.com"
+func printTestResult(name string, r testResult) {
+	switch r.status {
+	case testReachable:
+		fmt.Printf("  Testing %-15s %s %s\n", name, ui.Green(ui.Sym.OK+" reachable"), ui.DimString(fmt.Sprintf("(HTTP %d)", r.statusCode)))
+	case testNotConfigured:
+		fmt.Printf("  Testing %-15s %s\n", name, ui.Yellow("not configured"))
+	case testSkipped:
+		fmt.Printf("  Testing %-15s %s\n", name, ui.DimString("skipped"))
+	default:
+		if r.errMsg != "" {
+			fmt.Printf("  Testing %-15s %s (%s)\n", name, ui.Red(ui.Sym.Error+" unreachable"), r.errMsg)
 		} else {
-			return testResult{reachable: false, errMsg: "no URL to test"}
+			fmt.Printf("  Testing %-15s %s\n", name, ui.Red(ui.Sym.Error+" unreachable"))
 		}
 	}
+}
 
-	// Create HTTP client with timeout
+// checkProvider reports whether p is usable: its key is loaded and its
+// endpoint answers HTTP.
+func checkProvider(p *config.Provider) testResult {
+	if p.NeedsAPIKey() && p.GetAPIKey() == "" {
+		return testResult{status: testNotConfigured}
+	}
+	url := testURL(p)
+	if url == "" {
+		return testResult{status: testSkipped}
+	}
+	return probeURL(url)
+}
+
+// testURL returns the endpoint to probe; native and anthropic have no base URL
+// because Claude Code defaults to Anthropic's API.
+func testURL(p *config.Provider) string {
+	if p.BaseURL != "" {
+		return p.BaseURL
+	}
+	if p.Name == "native" || p.Name == "anthropic" {
+		return "https://api.anthropic.com"
+	}
+	return ""
+}
+
+func probeURL(url string) testResult {
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -148,16 +162,12 @@ func testProvider(p *config.Provider) testResult {
 		},
 	}
 
-	// Make request
-	resp, err := client.Get(testURL)
+	resp, err := client.Get(url)
 	if err != nil {
-		return testResult{reachable: false, errMsg: err.Error()}
+		return testResult{status: testUnreachable, errMsg: err.Error()}
 	}
 	defer resp.Body.Close()
 
 	// Any HTTP response means reachable
-	return testResult{
-		reachable:  true,
-		statusCode: resp.StatusCode,
-	}
+	return testResult{status: testReachable, statusCode: resp.StatusCode}
 }

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,12 +16,25 @@ type Manager struct {
 	configFile string
 	config     *Config
 	overrides  envOverrides
+	upgrade    *UpgradeResult
+}
+
+// UpgradeResult describes a config file Load migrated from an older version.
+type UpgradeResult struct {
+	From   string   // version found on disk
+	To     string   // ConfigVersion
+	Notes  []string // one per change (see Upgrade)
+	Backup string   // copy of the original file; empty if it couldn't be written
+	// SaveErr is set when the backup or upgraded file couldn't be written
+	// (e.g. a read-only config dir). The upgrade still applies in memory and
+	// is retried on the next run.
+	SaveErr error
 }
 
 // envOverrides records persisted config values that were replaced by SKINT_*
-// environment overrides at Load time. Save reverts to these so transient env
-// settings are never written to disk. A nil pointer means the field was not
-// overridden.
+// environment overrides at Load time or by command-line flags (see
+// ApplyFlagOverrides). Save reverts to these so transient settings are never
+// written to disk. A nil pointer means the field was not overridden.
 type envOverrides struct {
 	defaultProvider *fieldOverride[string]
 	outputFormat    *fieldOverride[string]
@@ -34,6 +47,16 @@ type envOverrides struct {
 type fieldOverride[T comparable] struct {
 	persisted T
 	applied   T
+}
+
+// setOverride replaces *field with v for this run, keeping the first persisted
+// value so a flag layered over an env override still reverts to the file's value.
+func setOverride[T comparable](o **fieldOverride[T], field *T, v T) {
+	if *o == nil {
+		*o = &fieldOverride[T]{persisted: *field}
+	}
+	(*o).applied = v
+	*field = v
 }
 
 // revert returns the value Save should persist: the pre-override value while the
@@ -77,6 +100,8 @@ func NewManagerWithPath(configPath string) (*Manager, error) {
 
 // Load reads the configuration from disk
 func (m *Manager) Load() error {
+	m.upgrade = nil
+
 	// Ensure config directory exists
 	if err := os.MkdirAll(m.configDir, 0700); err != nil {
 		return fmt.Errorf("failed to create config directory: %w", err)
@@ -106,6 +131,10 @@ func (m *Manager) Load() error {
 		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	// A file without a version: key predates the field and must be upgraded,
+	// so don't let the default's current version stand in for it.
+	m.config.Version = ""
+
 	// Parse YAML
 	if err := yaml.Unmarshal(data, m.config); err != nil {
 		return fmt.Errorf("failed to parse config file: %w", err)
@@ -115,6 +144,21 @@ func (m *Manager) Load() error {
 	for _, p := range m.config.Providers {
 		if p.APIKey != "" && p.APIKeyRef != "" {
 			p.APIKey = ""
+		}
+	}
+
+	// Migrate older schemas before validation, which rejects retired fields
+	// such as the "small" model mapping.
+	if NeedsUpgrade(m.config) {
+		from := m.config.Version
+		if from == "" {
+			from = "1.0"
+		}
+		m.upgrade = &UpgradeResult{
+			From:   from,
+			To:     ConfigVersion,
+			Notes:  Upgrade(m.config),
+			Backup: fmt.Sprintf("%s.v%s.bak", m.configFile, from),
 		}
 	}
 
@@ -129,7 +173,32 @@ func (m *Manager) Load() error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	if m.upgrade != nil {
+		if err := writeBackup(m.upgrade.Backup, data); err != nil {
+			m.upgrade.Backup = ""
+			m.upgrade.SaveErr = err
+		} else if err := m.Save(); err != nil {
+			m.upgrade.SaveErr = fmt.Errorf("failed to save upgraded config: %w", err)
+		}
+	}
+
 	return nil
+}
+
+// Upgrade returns what Load migrated, or nil if the config was already current.
+func (m *Manager) Upgrade() *UpgradeResult {
+	return m.upgrade
+}
+
+// writeBackup keeps the pre-upgrade config so a user can roll back.
+func writeBackup(path string, data []byte) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("config backup %s is a symlink - refusing to write for security", path)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return fmt.Errorf("failed to back up config before upgrade: %w", err)
+	}
+	return os.Chmod(path, 0600)
 }
 
 // Save writes the configuration to disk
@@ -153,6 +222,9 @@ func (m *Manager) Save() error {
 
 	// Revert env overrides so transient settings are not persisted.
 	toSave := m.configForSave()
+	if err := toSave.Validate(); err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
 
 	// Marshal to YAML
 	data, err := yaml.Marshal(&toSave)
@@ -194,36 +266,86 @@ func (m *Manager) Exists() bool {
 func (m *Manager) applyEnvOverrides() {
 	m.overrides = envOverrides{}
 
+	o := &m.overrides
 	if v := os.Getenv("SKINT_DEFAULT_PROVIDER"); v != "" {
-		m.overrides.defaultProvider = &fieldOverride[string]{persisted: m.config.DefaultProvider, applied: v}
-		m.config.DefaultProvider = v
+		setOverride(&o.defaultProvider, &m.config.DefaultProvider, v)
 	}
 	if v := os.Getenv("SKINT_OUTPUT_FORMAT"); v != "" {
-		switch v {
-		case FormatHuman, FormatJSON, FormatPlain:
-			m.overrides.outputFormat = &fieldOverride[string]{persisted: m.config.OutputFormat, applied: v}
-			m.config.OutputFormat = v
-		default:
+		if IsOutputFormat(v) {
+			setOverride(&o.outputFormat, &m.config.OutputFormat, v)
+		} else {
 			fmt.Fprintf(os.Stderr, "warning: ignoring invalid SKINT_OUTPUT_FORMAT=%q (valid: %s, %s, %s)\n",
 				v, FormatHuman, FormatJSON, FormatPlain)
 		}
 	}
-	if os.Getenv("SKINT_NO_COLOR") != "" || os.Getenv("NO_COLOR") != "" {
-		m.overrides.colorEnabled = &fieldOverride[bool]{persisted: m.config.ColorEnabled, applied: false}
-		m.config.ColorEnabled = false
+	if b, ok := EnvBool("SKINT_NO_COLOR"); ok && b {
+		setOverride(&o.colorEnabled, &m.config.ColorEnabled, false)
 	}
-	if os.Getenv("SKINT_NO_BANNER") != "" {
-		m.overrides.noBanner = &fieldOverride[bool]{persisted: m.config.NoBanner, applied: true}
-		m.config.NoBanner = true
+	// NO_COLOR (no-color.org) disables colour whatever its value.
+	if os.Getenv("NO_COLOR") != "" {
+		setOverride(&o.colorEnabled, &m.config.ColorEnabled, false)
 	}
-	if v := os.Getenv("SKINT_FORCE_FILE_STORE"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			m.overrides.forceFileStore = &fieldOverride[bool]{persisted: m.config.ForceFileStore, applied: b}
-			m.config.ForceFileStore = b
-		} else {
-			fmt.Fprintf(os.Stderr, "warning: ignoring invalid SKINT_FORCE_FILE_STORE=%q (use 1/0 or true/false)\n", v)
-		}
+	if b, ok := EnvBool("SKINT_NO_BANNER"); ok {
+		setOverride(&o.noBanner, &m.config.NoBanner, b)
 	}
+	if b, ok := EnvBool("SKINT_FORCE_FILE_STORE"); ok {
+		setOverride(&o.forceFileStore, &m.config.ForceFileStore, b)
+	}
+}
+
+// FlagOverrides are command-line settings that apply to the current run only.
+// Zero values leave the config untouched.
+type FlagOverrides struct {
+	NoColor      bool
+	NoBanner     bool
+	OutputFormat string
+}
+
+// ApplyFlagOverrides applies command-line flags over the loaded config. Like
+// SKINT_* env overrides they are reverted by Save, so a one-off --output json
+// never rewrites config.yaml. Call after Load, which resets overrides.
+func (m *Manager) ApplyFlagOverrides(f FlagOverrides) error {
+	if f.OutputFormat != "" && !IsOutputFormat(f.OutputFormat) {
+		return fmt.Errorf("invalid output format %q: must be %s, %s or %s", f.OutputFormat, FormatHuman, FormatJSON, FormatPlain)
+	}
+	o := &m.overrides
+	if f.NoColor {
+		setOverride(&o.colorEnabled, &m.config.ColorEnabled, false)
+	}
+	if f.NoBanner {
+		setOverride(&o.noBanner, &m.config.NoBanner, true)
+	}
+	if f.OutputFormat != "" {
+		setOverride(&o.outputFormat, &m.config.OutputFormat, f.OutputFormat)
+	}
+	return nil
+}
+
+// IsOutputFormat reports whether v is a supported output format.
+func IsOutputFormat(v string) bool {
+	return v == FormatHuman || v == FormatJSON || v == FormatPlain
+}
+
+// EnvBool reads a boolean environment variable. It accepts the values
+// strconv.ParseBool does plus yes/no and on/off. ok is false when the variable
+// is unset or empty, or invalid (which prints a warning).
+func EnvBool(name string) (value, ok bool) {
+	v := os.Getenv(name)
+	if v == "" {
+		return false, false
+	}
+	switch strings.ToLower(v) {
+	case "yes", "on":
+		return true, true
+	case "no", "off":
+		return false, true
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: ignoring invalid %s=%q (use 1/0, true/false or yes/no)\n", name, v)
+		return false, false
+	}
+	return b, true
 }
 
 // resolveDefaultProviderOverride handles a SKINT_DEFAULT_PROVIDER that names an
@@ -250,6 +372,11 @@ func (m *Manager) resolveDefaultProviderOverride() {
 func (m *Manager) configForSave() Config {
 	c := *m.config
 	c.DefaultProvider = m.overrides.defaultProvider.revert(c.DefaultProvider)
+	// The persisted default may have been removed or renamed while an env
+	// override was active; writing it back would leave a config that can't load.
+	if c.DefaultProvider != "" && c.DefaultProvider != "native" && c.GetProvider(c.DefaultProvider) == nil {
+		c.DefaultProvider = ""
+	}
 	c.OutputFormat = m.overrides.outputFormat.revert(c.OutputFormat)
 	c.ColorEnabled = m.overrides.colorEnabled.revert(c.ColorEnabled)
 	c.NoBanner = m.overrides.noBanner.revert(c.NoBanner)
@@ -337,7 +464,8 @@ func GetCacheDir() (string, error) {
 	return filepath.Join(home, ".cache", "skint"), nil
 }
 
-// GetBinDir returns the appropriate bin directory
+// GetBinDir returns the directory skint installs into and writes scripts to:
+// SKINT_BIN if set, otherwise ~/.local/bin (matching make install).
 func GetBinDir() (string, error) {
 	// Check SKINT_BIN
 	if bin := os.Getenv("SKINT_BIN"); bin != "" {
@@ -347,11 +475,6 @@ func GetBinDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("failed to get home directory: %w", err)
-	}
-
-	// macOS: ~/bin, Linux: ~/.local/bin
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "bin"), nil
 	}
 
 	return filepath.Join(home, ".local", "bin"), nil

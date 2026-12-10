@@ -1,7 +1,9 @@
 package tui
 
 import (
-	"github.com/charmbracelet/lipgloss"
+	"image/color"
+
+	"charm.land/lipgloss/v2"
 )
 
 // Styles holds all the Lipgloss styles for the TUI
@@ -37,8 +39,11 @@ type Styles struct {
 	List         lipgloss.Style
 	ListItem     lipgloss.Style
 	ListSelected lipgloss.Style
-	ListActive   lipgloss.Style
-	Category     lipgloss.Style
+	// ListSelectedDesc is the selected item's description line, on the same
+	// highlight as ListSelected
+	ListSelectedDesc lipgloss.Style
+	ListActive       lipgloss.Style
+	Category         lipgloss.Style
 
 	// Box styles
 	Box        lipgloss.Style
@@ -61,14 +66,16 @@ type Styles struct {
 	HeaderSep  lipgloss.Style
 
 	// Colors
-	PrimaryColor   lipgloss.Color
-	SecondaryColor lipgloss.Color
-	SuccessColor   lipgloss.Color
-	ErrorColor     lipgloss.Color
-	WarningColor   lipgloss.Color
-	InfoColor      lipgloss.Color
-	DimColor       lipgloss.Color
-	BgColor        lipgloss.Color
+	PrimaryColor   color.Color
+	SecondaryColor color.Color
+	SuccessColor   color.Color
+	ErrorColor     color.Color
+	WarningColor   color.Color
+	InfoColor      color.Color
+	DimColor       color.Color
+	BgColor        color.Color
+	// HighlightColor is the selected list item's background
+	HighlightColor color.Color
 }
 
 // DefaultStyles returns the default styles for the TUI
@@ -82,6 +89,11 @@ func DefaultStyles() Styles {
 	info := lipgloss.Color("#3B82F6")      // Blue
 	dim := lipgloss.Color("#6B7280")       // Gray
 	bg := lipgloss.Color("#1F2937")        // Dark gray
+	// Deep violet: white text on it is about 11:1, the lavender
+	// description text about 8:1
+	highlight := lipgloss.Color("#4C1D95")
+	highlightText := lipgloss.Color("#DDD6FE")
+	highlightBar := lipgloss.Color("#A78BFA")
 
 	s := Styles{
 		PrimaryColor:   primary,
@@ -92,6 +104,7 @@ func DefaultStyles() Styles {
 		InfoColor:      info,
 		DimColor:       dim,
 		BgColor:        bg,
+		HighlightColor: highlight,
 	}
 
 	// Container styles
@@ -192,13 +205,23 @@ func DefaultStyles() Styles {
 		PaddingBottom(0)
 
 	s.ListSelected = lipgloss.NewStyle().
-		Foreground(primary).
+		Foreground(lipgloss.Color("#FFFFFF")).
+		Background(highlight).
 		Bold(true).
 		PaddingLeft(1).
 		PaddingRight(2).
 		BorderLeft(true).
 		BorderStyle(lipgloss.ThickBorder()).
-		BorderForeground(primary)
+		BorderForeground(highlightBar)
+
+	s.ListSelectedDesc = lipgloss.NewStyle().
+		Foreground(highlightText).
+		Background(highlight).
+		PaddingLeft(3).
+		PaddingRight(2).
+		BorderLeft(true).
+		BorderStyle(lipgloss.ThickBorder()).
+		BorderForeground(highlightBar)
 
 	s.ListActive = lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#FFFFFF")).

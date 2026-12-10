@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/launcher"
@@ -17,10 +18,11 @@ func NewGenerateCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "generate-scripts",
 		Short: "Generate shell scripts for providers",
-		Long: `Generate legacy shell scripts for all configured providers.
+		Long: `Generate shell scripts for all configured providers.
 
-This creates scripts like 'skintai' in your bin directory for
-backward compatibility with the old bash version.`,
+This creates a script named skint-<provider> (e.g. skint-zai) for each
+provider in the bin directory ($SKINT_BIN, --bin-dir, or ~/.local/bin).
+Scripts embed the provider's API key, so they are written owner-only.`,
 		RunE: runGenerate,
 	}
 }
@@ -28,8 +30,7 @@ backward compatibility with the old bash version.`,
 func runGenerate(cmd *cobra.Command, args []string) error {
 	cc := GetContext(cmd)
 
-	// Get bin directory
-	binDir, err := config.GetBinDir()
+	binDir, err := cc.binDir()
 	if err != nil {
 		return fmt.Errorf("failed to get bin directory: %w", err)
 	}
@@ -44,8 +45,14 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	failed := 0
 
 	for _, p := range cc.Cfg.Providers {
-		// Load API key if needed
-		if p.NeedsAPIKey() && p.GetAPIKey() == "" && p.APIKeyRef != "" {
+		// A native script would export provider-clearing unsets and the
+		// marker, overriding the user's own Anthropic or Bedrock setup.
+		if p.Name == "native" {
+			continue
+		}
+		// Load any referenced key, including for custom providers that don't
+		// require one but have one set.
+		if p.GetAPIKey() == "" && p.APIKeyRef != "" {
 			key, err := cc.SecretsMgr.RetrieveByReference(p.APIKeyRef)
 			if err != nil {
 				if cc.Verbose {
@@ -77,11 +84,6 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		generated++
 	}
 
-	// Save banner
-	if err := saveBanner(); err != nil && cc.Verbose {
-		ui.Warning("Failed to save banner: %v", err)
-	}
-
 	// Output results
 	if cc.Cfg.OutputFormat == config.FormatJSON {
 		return cc.Output(map[string]any{
@@ -109,41 +111,11 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check PATH
-	path := os.Getenv("PATH")
-	containsBinDir := false
-	for _, p := range filepath.SplitList(path) {
-		if p == binDir {
-			containsBinDir = true
-			break
-		}
-	}
-
-	if !containsBinDir {
+	if !slices.Contains(filepath.SplitList(os.Getenv("PATH")), binDir) {
 		ui.Warning("\n'%s' is not in your PATH.", binDir)
 		ui.Info("Add it to your shell profile:")
 		ui.Dim("  export PATH=\"%s:$PATH\"\n", binDir)
 	}
 
 	return nil
-}
-
-func saveBanner() error {
-	dataDir, err := config.GetDataDir()
-	if err != nil {
-		return err
-	}
-
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
-		return err
-	}
-
-	banner := `  ____ _       _   _
- / ___| | ___ | |_| |__   ___ _ __
-| |   | |/ _ \| __| '_ \ / _ \ '__|
-| |___| | (_) | |_| | | |  __/ |
- \____|_|\___/ \__|_| |_|\___|_|
-`
-
-	bannerPath := filepath.Join(dataDir, "banner")
-	return os.WriteFile(bannerPath, []byte(banner), 0644)
 }

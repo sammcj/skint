@@ -28,7 +28,10 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	configDir := cc.ConfigMgr.ConfigDir()
 	dataDir, _ := config.GetDataDir()
 	cacheDir, _ := config.GetCacheDir()
-	binDir, _ := config.GetBinDir()
+	binDir, err := cc.binDir()
+	if err != nil {
+		return fmt.Errorf("failed to get bin directory: %w", err)
+	}
 
 	// Check if Claude is installed
 	claudePath, claudeErr := exec.LookPath("claude")
@@ -38,6 +41,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		result := map[string]any{
 			"version":          version,
 			"config_dir":       configDir,
+			"config_file":      cc.ConfigMgr.ConfigFile(),
 			"data_dir":         dataDir,
 			"cache_dir":        cacheDir,
 			"bin_dir":          binDir,
@@ -62,8 +66,13 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	// Plain output
 	if cc.Cfg.OutputFormat == config.FormatPlain {
 		fmt.Printf("Version: %s\n", version)
-		fmt.Printf("Config: %s\n", configDir)
+		fmt.Printf("Config: %s\n", cc.ConfigMgr.ConfigFile())
+		fmt.Printf("Data: %s\n", dataDir)
+		fmt.Printf("Cache: %s\n", cacheDir)
+		fmt.Printf("Bin: %s\n", binDir)
 		fmt.Printf("Providers: %d\n", len(cc.Cfg.Providers))
+		fmt.Printf("Default: %s\n", cc.Cfg.DefaultProvider)
+		fmt.Printf("Claude: %t\n", claudeErr == nil)
 		return nil
 	}
 
@@ -73,7 +82,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 
 	ui.Log("  Version:     %s", ui.Bold(version))
-	ui.Log("  Config:      %s", configDir)
+	ui.Log("  Config:      %s", cc.ConfigMgr.ConfigFile())
 	ui.Log("  Data:        %s", dataDir)
 	ui.Log("  Cache:       %s", cacheDir)
 	ui.Log("  Bin:         %s", binDir)

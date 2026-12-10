@@ -27,9 +27,10 @@ func main() {
 	rootCmd.AddCommand(commands.NewMigrateCmd())
 	rootCmd.AddCommand(commands.NewUninstallCmd())
 
-	// Execute
+	// The root command silences cobra's own error and usage output, so this
+	// is the only place an error is printed.
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }

@@ -104,6 +104,21 @@ func TestUnescape(t *testing.T) {
 			input: "",
 			want:  "",
 		},
+		{
+			name:  "escaped backslash before n stays a literal backslash and n",
+			input: `C:\\new`,
+			want:  `C:\new`,
+		},
+		{
+			name:  "escaped backslash before t and dollar",
+			input: `a\\tb\\$c`,
+			want:  `a\tb\$c`,
+		},
+		{
+			name:  "trailing lone backslash is kept",
+			input: `abc\`,
+			want:  `abc\`,
+		},
 	}
 
 	for _, tc := range tests {

@@ -2,10 +2,17 @@ package config
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 )
 
-// ConfigVersion is the current configuration file format version
-const ConfigVersion = "1.0"
+// envNamePattern is a POSIX shell variable name. env keys are written unquoted
+// into `skint env` output and generated scripts, so anything else is unsafe.
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ConfigVersion is the current configuration file format version. Bump it when
+// Upgrade gains a step, so existing configs are rewritten and users notified.
+const ConfigVersion = "1.1"
 
 // Config represents the complete Skint configuration
 type Config struct {
@@ -38,15 +45,28 @@ type Provider struct {
 	// DefaultModel is the primary model for builtin providers (the provider's default offering).
 	// Model is the specific model ID for OpenRouter/custom providers (user-selected).
 	// Use EffectiveModel() to get whichever is set.
-	DefaultModel  string            `yaml:"default_model,omitempty" mapstructure:"default_model"`
-	Model         string            `yaml:"model,omitempty" mapstructure:"model"`
+	DefaultModel string `yaml:"default_model,omitempty" mapstructure:"default_model"`
+	Model        string `yaml:"model,omitempty" mapstructure:"model"`
+
+	// ModelMappings maps a Claude Code model tier (see ModelTiers) to the
+	// provider's model ID. Tiers left unset fall back to EffectiveModel() for
+	// third-party endpoints, so Claude Code never sends claude-* IDs to them.
 	ModelMappings map[string]string `yaml:"model_mappings,omitempty" mapstructure:"model_mappings"`
+
+	// ModelNames sets the label Claude Code's /model picker shows for a tier.
+	ModelNames map[string]string `yaml:"model_names,omitempty" mapstructure:"model_names"`
+
+	// Env holds extra variables passed to claude for this provider, e.g.
+	// CLAUDE_CODE_AUTO_COMPACT_WINDOW or CLAUDE_CODE_EFFORT_LEVEL. Applied last,
+	// so it can also override anything skint derives.
+	Env map[string]string `yaml:"env,omitempty" mapstructure:"env"`
 
 	// Local provider specific
 	AuthToken string `yaml:"auth_token,omitempty" mapstructure:"auth_token"`
 
-	// Custom provider specific
-	APIType string `yaml:"api_type,omitempty" mapstructure:"api_type"` // "anthropic" or "openai"
+	// Custom provider specific. Only "anthropic" can launch; "openai" is kept
+	// so configs written by older versions still load and can be reported.
+	APIType string `yaml:"api_type,omitempty" mapstructure:"api_type"`
 
 	// Env var override for API key (e.g. ANTHROPIC_API_KEY instead of ANTHROPIC_AUTH_TOKEN)
 	KeyEnvVar string `yaml:"key_env_var,omitempty" mapstructure:"key_env_var"`
@@ -66,8 +86,28 @@ const (
 // API types for custom providers
 const (
 	APITypeAnthropic = "anthropic"
-	APITypeOpenAI    = "openai"
+	// APITypeOpenAI is no longer launchable: Claude Code only speaks the
+	// Anthropic Messages API and ignores OPENAI_* variables.
+	APITypeOpenAI = "openai"
 )
+
+// Model tiers Claude Code lets a provider remap. These are the valid keys of
+// Provider.ModelMappings; all but TierSubagent are valid in Provider.ModelNames.
+const (
+	TierOpus     = "opus"
+	TierSonnet   = "sonnet"
+	TierHaiku    = "haiku"
+	TierFable    = "fable"
+	TierSubagent = "subagent"
+)
+
+// ModelTiers lists the tiers in display order.
+var ModelTiers = []string{TierOpus, TierSonnet, TierHaiku, TierFable, TierSubagent}
+
+// IsModelTier reports whether name is a valid ModelMappings key.
+func IsModelTier(name string) bool {
+	return slices.Contains(ModelTiers, name)
+}
 
 // Output formats
 const (
@@ -144,6 +184,22 @@ func (p *Provider) Validate() error {
 		return fmt.Errorf("invalid api_type %q: must be %q or %q", p.APIType, APITypeAnthropic, APITypeOpenAI)
 	}
 
+	for tier := range p.ModelMappings {
+		if !IsModelTier(tier) {
+			return fmt.Errorf("invalid model_mappings key %q: must be one of %v", tier, ModelTiers)
+		}
+	}
+	for k := range p.Env {
+		if !envNamePattern.MatchString(k) {
+			return fmt.Errorf("invalid env variable name %q", k)
+		}
+	}
+	for tier := range p.ModelNames {
+		if !IsModelTier(tier) || tier == TierSubagent {
+			return fmt.Errorf("invalid model_names key %q: must be one of %v", tier, ModelTiers[:4])
+		}
+	}
+
 	return nil
 }
 
@@ -201,9 +257,10 @@ func (p *Provider) EffectiveModel() string {
 }
 
 // NeedsAPIKey returns true if this provider requires an API key.
-// Local providers and the native Anthropic provider do not need one.
+// Local and custom providers (often unauthenticated proxies) and the native
+// Anthropic provider do not need one.
 func (p *Provider) NeedsAPIKey() bool {
-	return p.Type != ProviderTypeLocal && p.Name != "native"
+	return p.Type != ProviderTypeLocal && p.Type != ProviderTypeCustom && p.Name != "native"
 }
 
 // IsConfigured returns true if this provider has been fully configured.

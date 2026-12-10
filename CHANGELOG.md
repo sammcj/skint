@@ -2,6 +2,44 @@
 
 <!-- Add changes following the format below - keep them concise and leave this comment as-is, use date +'%F %H:%M' for the date and local time  -->
 
+## 2026-12-10 09:13
+
+### Added
+
+- **Model tiers**: per-provider `model_mappings` for `opus`, `sonnet`, `haiku`, `fable` and `subagent` (Claude Code's `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`), applied to every provider type. Unmapped tiers other than `subagent` fall back to the provider's main model on any provider with an endpoint, so one configured model covers them. `subagent` stays unset unless mapped, so each subagent uses its own model
+- **Model names**: per-provider `model_names` set the `/model` picker labels (`ANTHROPIC_DEFAULT_*_MODEL_NAME`)
+- **Provider env**: per-provider `env` map for extra Claude Code variables such as `CLAUDE_CODE_EFFORT_LEVEL`
+- **Config upgrade**: schema 1.1. Older configs are migrated on load, backed up to `config.yaml.v<old>.bak`, and a notice lists the changes and new options. Untouched registry defaults and labels are refreshed, `model_mappings.small` becomes `haiku`, unknown `model_mappings` keys are dropped, and OpenAI-type providers are flagged. A read-only config dir upgrades in memory with a one-line warning
+- **TUI**: model tier editor (`m` on a configured provider), and tier model fields on each provider form under the renamed "Main model" field. Model fields pick from the provider's fetched models, falling back to typed IDs when the list can't be fetched. The picker opens unfiltered on the current model, shows its typed filter, and lists exact-name suggestions (`opus`, `claude-opus`, `claude-opus-latest`, `global-claude-opus-latest` and the same per tier) first. The picker opens with Enter on a model field, so the arrow keys always move between fields. A tier can be left unset (`-` or the picker's "Not set" entry, saved as `""`) so Claude Code uses its own default. The Anthropic API provider shows no tier fields, as Claude Code's own models apply. Pasted text goes into the focused field or picker filter. The selected provider in the list is highlighted with a background colour. Forms taller than the terminal scroll to keep the focused field (and its picker) in view, with the key help and any error pinned at the bottom. Saving (Enter on other fields, or Ctrl+S) asks for confirmation (`y`). `skint config <provider>` opens that provider's screen directly
+- **Launch**: warns when a Claude Code `settings.json` `env` block sets a variable skint controls, since it overrides skint's value
+- `skint uninstall --dry-run`; release `SHA256SUMS`, checked by `install.sh`
+
+### Changed
+
+- **Providers**: one implementation for all types. Registry defaults refreshed: Z.AI `glm-5.4[1m]`, MiniMax `MiniMax-M4[1m]`, Kimi Code `https://api.kimi.ai/coding/` with `k3.1-pro` and `ANTHROPIC_API_KEY` (existing `api.kimi.com` China-endpoint configs are kept, with a note), Moonshot `kimi-k3[1m]`, DeepSeek `deepseek-flash[1m]`, llama.cpp port `9931` (new configs only; existing local `base_url`s are kept and the upgrade notes the new port)
+- **Removed**: NVIDIA NIM and OpenAI-compatible custom providers. Claude Code ignores `OPENAI_*`, so these silently ran on the Claude subscription. `ANTHROPIC_SMALL_FAST_MODEL` (deprecated) is no longer set
+- Custom providers no longer require an API key. Keyless third-party endpoints get a placeholder token so Claude Code never sends the claude.ai OAuth token to them
+- Default bin dir is `~/.local/bin` on all platforms; `--bin-dir` is honoured
+- Empty `default_provider` means native for `skint exec`, matching `skint env`
+- **Dependencies**: Go 1.27.5; TUI moved to Bubble Tea v2 (`charm.land/bubbletea/v2`), Lip Gloss v2 and Bubbles v2; other modules updated
+
+### Fixed
+
+- Launch strips `CLAUDE_CODE_USE_BEDROCK`/`VERTEX`/`FOUNDRY` and other routing overrides; `skint env` unsets the previous provider's variables. Exports now carry a `SKINT_PROVIDER` marker, and native launches (TUI, `use native`, `exec`) strip skint-exported variables only when it is present
+- `uninstall` with `--config` deleted the config file's whole parent directory; it now removes only skint paths, deletes stored keys, and reports errors. The interactive confirmation phrase can now match
+- `--output`, `--no-color` and `--no-banner` were written into `config.yaml`; `output_format` from the config was ignored
+- `skint --continue use <provider>`, `--config` before `use`/`exec`, and `use --help` now work; `use` applies `claude_args`
+- `config remove` of the default provider failed after deleting its key
+- `skint test` exits non-zero on failure; errors print once without usage text
+- TUI: editing a custom provider wiped its saved key; re-entering a key dropped hand edits; duplicate list entries; Tab stuck in the model picker; spaces dropped; mouse capture blocked text selection; model fetch ignored local auth tokens and saved keys
+- Generated `skint-<name>` scripts are re-tightened to `0700` when overwritten and no longer source the retired `secrets.env`
+- `install.sh` downloaded asset names CI never published and its source fallback was unreachable; release workflow no longer expands commit messages into shell
+- Legacy bash migration unescaped `\\n` incorrectly
+- Provider `env` extras leaked into native and other-provider launches; they're now stripped when `SKINT_PROVIDER` is present. `env` keys must be valid shell names
+- `generate-scripts` no longer writes a `skint-native` that cleared the user's own Anthropic or Bedrock setup
+- TUI: renaming a custom provider left its key stored under the old name; the key moves to the new name and the old secret is deleted only after the config saves. `skint config <provider>` now honours the launch and test actions
+- `install.sh` uses the `/releases/latest/download` redirect (no API rate limit) and leaves the Go version check to `go build`
+
 ## 2026-10-07 06:15
 
 ### Fixed

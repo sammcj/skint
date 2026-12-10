@@ -2,14 +2,14 @@
 
 ## Project Overview
 
-**Skint** is a CLI launcher that wraps Claude Code with different LLM provider configurations. It sets environment variables (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, model mappings, etc.) then exec's into the `claude` binary.
+**Skint** is a CLI launcher that wraps Claude Code with different LLM provider configurations. It sets environment variables (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, model tiers, etc.) then exec's into the `claude` binary.
 
 ## Development Setup
 
 ```bash
 make build      # Build binary
 make test       # Run tests
-make lint       # golangci-lint
+make lint       # golangci-lint and gofmt check
 make fmt        # Format code
 make deps       # Download and tidy modules
 ```
@@ -22,7 +22,8 @@ skint/
 ├── internal/
 │   ├── commands/            # Cobra command definitions
 │   ├── config/              # YAML config loading/saving (XDG-compliant)
-│   ├── providers/           # Provider interface and implementations
+│   ├── providers/           # Provider implementation and built-in registry
+│   ├── models/              # Model list fetching for the TUI picker
 │   ├── launcher/            # Builds env vars and exec's claude
 │   ├── secrets/             # OS keyring + encrypted file fallback
 │   ├── tui/                 # Bubble Tea interactive UI
@@ -41,9 +42,9 @@ skint/
 
 ## Key Conventions
 
-- Config version is `"1.0"` (string in YAML)
+- Config version is `config.ConfigVersion` (string in YAML). Changing a registry default needs a version bump and an entry in `config.DefaultsUpgrades` so existing configs are migrated
 - Provider types: `builtin`, `openrouter`, `local`, `custom`
-- API types for custom providers: `anthropic`, `openai`
+- Every provider talks the Anthropic Messages API. Custom `api_type: openai` still loads but can't launch
 - Output formats: `human`, `json`, `plain`
 - Environment variable overrides use `SKINT_` prefix
 - Banner output goes to stderr, not stdout

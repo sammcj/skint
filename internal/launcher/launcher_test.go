@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sammcj/skint/internal/config"
@@ -145,29 +146,153 @@ func TestFilterEnvVars(t *testing.T) {
 	}
 }
 
-func TestConflictingEnvVars(t *testing.T) {
-	// Verify the shared list contains the expected variables.
-	expected := map[string]bool{
-		"ANTHROPIC_BASE_URL":             true,
-		"ANTHROPIC_AUTH_TOKEN":           true,
-		"ANTHROPIC_API_KEY":              true,
-		"ANTHROPIC_MODEL":                true,
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL":  true,
-		"ANTHROPIC_DEFAULT_SONNET_MODEL": true,
-		"ANTHROPIC_DEFAULT_OPUS_MODEL":   true,
-		"ANTHROPIC_SMALL_FAST_MODEL":     true,
-		"OPENAI_BASE_URL":                true,
-		"OPENAI_API_KEY":                 true,
-		"OPENAI_MODEL":                   true,
+func zaiProvider(t *testing.T) providers.Provider {
+	t.Helper()
+	p, err := providers.FromConfig(&config.Provider{
+		Name: "zai", Type: config.ProviderTypeBuiltin, BaseURL: "https://api.z.ai/api/anthropic", DefaultModel: "glm",
+		Env: map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "max"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetAPIKey("zai-key")
+	return p
+}
+
+func TestProviderEnviron(t *testing.T) {
+	base := []string{
+		"PATH=/bin",
+		"CLAUDE_CODE_USE_BEDROCK=1",          // would outrank the provider's token
+		"ANTHROPIC_DEFAULT_OPUS_MODEL=stale", // left by an earlier eval
+		"ANTHROPIC_SMALL_FAST_MODEL=stale",   // deprecated, exported by old versions
+		"ANTHROPIC_API_KEY=sk-real",          // must not reach a third party
+		"CLAUDE_CODE_EFFORT_LEVEL=low",       // provider env extra wins
 	}
 
-	if len(ConflictingEnvVars) != len(expected) {
-		t.Fatalf("ConflictingEnvVars has %d entries, expected %d", len(ConflictingEnvVars), len(expected))
-	}
+	env := ProviderEnviron(base, zaiProvider(t), nil)
 
-	for _, v := range ConflictingEnvVars {
-		if !expected[v] {
-			t.Errorf("unexpected entry in ConflictingEnvVars: %s", v)
+	for _, want := range []string{"PATH=/bin", "ANTHROPIC_BASE_URL=https://api.z.ai/api/anthropic", "ANTHROPIC_AUTH_TOKEN=zai-key",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL=glm", "CLAUDE_CODE_EFFORT_LEVEL=max", "SKINT_PROVIDER=zai"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("missing %s in %v", want, env)
 		}
+	}
+	for _, e := range env {
+		name, _, _ := strings.Cut(e, "=")
+		switch name {
+		case "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_API_KEY":
+			t.Errorf("%s should have been removed", e)
+		}
+	}
+	if n := slices.IndexFunc(env, func(e string) bool { return strings.HasPrefix(e, "CLAUDE_CODE_EFFORT_LEVEL=") }); n < 0 ||
+		slices.ContainsFunc(env[n+1:], func(e string) bool { return strings.HasPrefix(e, "CLAUDE_CODE_EFFORT_LEVEL=") }) {
+		t.Errorf("CLAUDE_CODE_EFFORT_LEVEL should appear exactly once: %v", env)
+	}
+}
+
+func TestProviderEnviron_StripsOtherProvidersExtras(t *testing.T) {
+	extras := []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
+	own := []string{"PATH=/bin", "CLAUDE_CODE_AUTO_COMPACT_WINDOW=50000"}
+	if env := ProviderEnviron(own, zaiProvider(t), extras); !slices.Contains(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=50000") {
+		t.Errorf("user's own variable removed without a skint marker: %v", env)
+	}
+	// Left by a previous provider's eval: the marker is present
+	exported := append(slices.Clone(own), "SKINT_PROVIDER=other")
+	if env := ProviderEnviron(exported, zaiProvider(t), extras); slices.Contains(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=50000") {
+		t.Errorf("previous provider's extra leaked into zai: %v", env)
+	}
+}
+
+func TestProviderEnvVars_LeavesUserRoutingForNative(t *testing.T) {
+	// Native launches strip skint's own variables but keep the user's choice
+	// of Bedrock/Vertex/etc.
+	if slices.Contains(ProviderEnvVars, "CLAUDE_CODE_USE_BEDROCK") {
+		t.Error("ProviderEnvVars must not include CLAUDE_CODE_USE_BEDROCK")
+	}
+	for _, v := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"} {
+		if !slices.Contains(ProviderEnvVars, v) {
+			t.Errorf("ProviderEnvVars missing %s", v)
+		}
+	}
+	if !slices.Contains(ConflictingEnvVars, "CLAUDE_CODE_USE_BEDROCK") {
+		t.Error("ConflictingEnvVars must include CLAUDE_CODE_USE_BEDROCK")
+	}
+}
+
+func TestGenerateScript_TightensExistingFileAndContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "skint-zai")
+	if err := os.WriteFile(path, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := GenerateScript(zaiProvider(t), dir); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0700 {
+		t.Errorf("perm = %o, want 0700", perm)
+	}
+	data, _ := os.ReadFile(path)
+	script := string(data)
+	for _, want := range []string{"export ANTHROPIC_AUTH_TOKEN='zai-key'", "unset ANTHROPIC_API_KEY", "unset CLAUDE_CODE_USE_BEDROCK", "exec claude \"$@\""} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "secrets.env") {
+		t.Error("script still sources the retired secrets.env")
+	}
+}
+
+func TestShellExports_QuotesValues(t *testing.T) {
+	out := ShellExports(map[string]string{"ANTHROPIC_MODEL": "it's", "ANTHROPIC_API_KEY": ""}, "EXTRA_VAR")
+	if !strings.Contains(out, "export ANTHROPIC_MODEL='it'\"'\"'s'") {
+		t.Errorf("value not quoted safely:\n%s", out)
+	}
+	if !strings.Contains(out, "unset ANTHROPIC_API_KEY\n") || !strings.Contains(out, "unset EXTRA_VAR\n") {
+		t.Errorf("missing unset lines:\n%s", out)
+	}
+	if strings.Contains(out, "unset ANTHROPIC_MODEL") {
+		t.Errorf("exported var also unset:\n%s", out)
+	}
+}
+
+func TestSettingsEnvConflicts(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "settings.json")
+	broken := filepath.Join(dir, "broken.json")
+	_ = os.WriteFile(user, []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://elsewhere","OTHER":"1"}}`), 0600)
+	_ = os.WriteFile(broken, []byte("{not json"), 0600)
+
+	got := SettingsEnvConflicts([]string{user, broken, filepath.Join(dir, "missing.json")}, ConflictingEnvVars)
+
+	if len(got) != 1 || got[0].File != user || got[0].Var != "ANTHROPIC_BASE_URL" {
+		t.Errorf("conflicts = %+v", got)
+	}
+}
+
+func TestNativeEnviron(t *testing.T) {
+	own := []string{"PATH=/bin", "ANTHROPIC_API_KEY=sk-own", "ANTHROPIC_BASE_URL=https://corp-gw", "CLAUDE_CODE_USE_BEDROCK=1"}
+	extras := []string{"ANTHROPIC_CUSTOM_HEADERS_EXTRA"}
+	own = append(own, "ANTHROPIC_CUSTOM_HEADERS_EXTRA=mine")
+	if got := NativeEnviron(own, extras); !slices.Equal(got, own) {
+		t.Errorf("user's own setup changed without a skint marker: %v", got)
+	}
+
+	exported := append(slices.Clone(own), "SKINT_PROVIDER=zai", "ANTHROPIC_DEFAULT_OPUS_MODEL=glm")
+	got := NativeEnviron(exported, extras)
+	for _, e := range got {
+		name, _, _ := strings.Cut(e, "=")
+		if slices.Contains(ProviderEnvVars, name) || slices.Contains(extras, name) {
+			t.Errorf("%s left in a native env after skint exported provider vars", e)
+		}
+	}
+	if !slices.Contains(got, "CLAUDE_CODE_USE_BEDROCK=1") || !slices.Contains(got, "PATH=/bin") {
+		t.Errorf("unrelated vars removed: %v", got)
 	}
 }

@@ -1,15 +1,16 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/list"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/list"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/models"
 	"github.com/sammcj/skint/internal/providers"
@@ -24,18 +25,18 @@ const (
 	ScreenProviderConfig
 	ScreenAPIKeyInput
 	ScreenCustomProvider
+	ScreenModelTiers
 	ScreenSuccess
 	ScreenError
 )
 
-// customFormFieldCount is the number of fields in the custom provider form
-const customFormFieldCount = 6
-
-// localFormFieldCount is the number of fields in the local provider config form
-const localFormFieldCount = 3
-
-// apiKeyFormFieldCount is the number of fields in the API key form (API key + model)
-const apiKeyFormFieldCount = 2
+// Form field counts: each form's own fields, the last being the main model,
+// followed by one model field per tier.
+var (
+	customFormFieldCount = 5 + len(config.ModelTiers)
+	localFormFieldCount  = 3 + len(config.ModelTiers)
+	apiKeyFormFieldCount = 2 + len(config.ModelTiers)
+)
 
 // Model is the main TUI model
 type Model struct {
@@ -68,7 +69,20 @@ type Model struct {
 	customProviderDisplay string
 	customProviderURL     string
 	customProviderModel   string
-	customProviderAPIType string // "anthropic" or "openai"
+	// customOriginalName is the name of the provider being edited, or empty
+	// when adding one. It lets a rename replace the old entry.
+	customOriginalName string
+
+	// Tier inputs, indexed as tierFieldAt describes. The provider forms show
+	// the model entries; the tier editor shows models and labels.
+	tierInputs []string
+
+	// confirmSave is set when Enter asks to save a form; the next key answers
+	confirmSave bool
+	// scrollTop is the first body line shown when a form is taller than the
+	// terminal; scrollScreen is the screen it belongs to (see fitHeight)
+	scrollTop    int
+	scrollScreen Screen
 
 	// Local provider form fields
 	localProviderURL       string
@@ -79,12 +93,21 @@ type Model struct {
 	fetchedModels   []models.ModelInfo
 	modelPickerOpen bool
 	modelPickerIdx  int
-	modelFetching   bool
-	modelFetchErr   string
+	// pickerFilter narrows the open picker. It's kept apart from the field so
+	// a saved value doesn't hide the rest of the list.
+	pickerFilter string
+	// pickerPending records Enter on a model field while its list was still
+	// being fetched; the picker opens when the list arrives
+	pickerPending bool
+	modelFetching bool
+	modelFetchErr string
 	// fetchGeneration tags each async model fetch. Results whose generation no
 	// longer matches (a newer fetch started, or the picker was reset) are
 	// discarded so a late-arriving fetch cannot hijack a different screen.
 	fetchGeneration int
+	// fetchCancel aborts the in-flight fetch's HTTP request once its result
+	// can no longer be used.
+	fetchCancel context.CancelFunc
 
 	// Results
 	message       string
@@ -92,6 +115,9 @@ type Model struct {
 	done          bool
 	resultAction  string
 	successOption int // 0 = continue, 1 = launch claude
+
+	// staleKeys are secret names replaced by a rename, deleted after save
+	staleKeys []string
 
 	// Callbacks
 	onProviderSelect func(string) error
@@ -127,10 +153,14 @@ func (p ProviderItem) Title() string {
 
 func (p ProviderItem) Description() string {
 	if p.isAddNew {
-		return "Configure a custom API endpoint (OpenAI or Anthropic compatible)"
+		return "Configure a custom Anthropic Messages API endpoint"
 	}
 	return p.definition.Description
 }
+
+// maxHighlightWidth caps the selected item's highlight so it reads as a menu
+// row rather than a full-width bar.
+const maxHighlightWidth = 64
 
 // itemDelegate is the list item delegate
 type itemDelegate struct {
@@ -149,32 +179,46 @@ func (d itemDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 
 	var title, desc lipgloss.Style
 	isSelected := index == m.Index()
+	markerStyle := d.styles.Dimmed
+	switch {
+	case item.isAddNew:
+		markerStyle = d.styles.Info
+	case item.configured:
+		markerStyle = d.styles.Success
+	}
 
 	switch {
-	case item.active && isSelected:
-		// Active + selected: combine both indicators
-		title = d.styles.ListActive.Foreground(d.styles.PrimaryColor)
-		desc = d.styles.Dimmed.PaddingLeft(4)
+	case isSelected:
+		// One highlighted block across both lines; the bar turns green when
+		// the item is also the active provider
+		title, desc = d.styles.ListSelected, d.styles.ListSelectedDesc
+		if item.active {
+			title = title.BorderForeground(d.styles.SuccessColor)
+			desc = desc.BorderForeground(d.styles.SuccessColor)
+		}
+		if w := min(m.Width()-2, maxHighlightWidth); w > 0 {
+			title, desc = title.Width(w), desc.Width(w)
+		}
+		// Dim and blue markers take the highlight's text colour to stay
+		// readable on it
+		if !item.configured || item.isAddNew {
+			markerStyle = lipgloss.NewStyle().Foreground(desc.GetForeground())
+		}
+		markerStyle = markerStyle.Background(d.styles.HighlightColor)
 	case item.active:
 		title = d.styles.ListActive
-		desc = d.styles.Dimmed.PaddingLeft(4)
-	case isSelected:
-		title = d.styles.ListSelected
 		desc = d.styles.Dimmed.PaddingLeft(4)
 	default:
 		title = d.styles.ListItem.Foreground(d.styles.Normal.GetForeground())
 		desc = d.styles.Dimmed.PaddingLeft(4)
 	}
 
-	// Color the status indicators / add-new styling
-	titleStr := item.Title()
-	if item.isAddNew {
-		titleStr = strings.Replace(titleStr, "+", d.styles.Info.Render("+"), 1)
-	} else if item.configured {
-		titleStr = strings.Replace(titleStr, "✓", d.styles.Success.Render("✓"), 1)
-	} else {
-		titleStr = strings.Replace(titleStr, "○", d.styles.Dimmed.Render("○"), 1)
-	}
+	// The marker and name are styled separately, each carrying the line's
+	// colours: the marker's reset would otherwise clear them (and the
+	// highlight) for the rest of the line
+	marker, name, _ := strings.Cut(item.Title(), " ")
+	nameStyle := lipgloss.NewStyle().Foreground(title.GetForeground()).Background(title.GetBackground()).Bold(title.GetBold())
+	titleStr := markerStyle.Render(marker) + nameStyle.Render(" "+name)
 
 	fmt.Fprint(w, title.Render(titleStr)+"\n")
 	fmt.Fprint(w, desc.Render(item.Description()))
@@ -182,134 +226,9 @@ func (d itemDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 
 // NewModel creates a new TUI model
 func NewModel(cfg *config.Config, secretsMgr *secrets.Manager) *Model {
-	registry := providers.NewRegistry()
 	styles := DefaultStyles()
 
-	// Build provider list
-	var items []list.Item
-	providerItems := []ProviderItem{}
-
-	// Add providers by category
-	grouped := registry.GroupedList()
-
-	// Native group: "native" (Claude Subscription) is always configured, others may need API key
-	if native, ok := grouped["Native"]; ok {
-		for _, def := range native {
-			needsKey := def.Name != "native"
-			configured := !needsKey
-			if needsKey {
-				p := cfg.GetProvider(def.Name)
-				configured = p != nil && p.IsConfigured()
-			}
-			item := ProviderItem{
-				definition: def,
-				configured: configured,
-				active:     cfg.DefaultProvider == def.Name || (cfg.DefaultProvider == "" && def.Name == "native"),
-				category:   "Native",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// International
-	if intl, ok := grouped["International"]; ok {
-		for _, def := range intl {
-			p := cfg.GetProvider(def.Name)
-			configured := p != nil && p.IsConfigured()
-			item := ProviderItem{
-				definition: def,
-				configured: configured,
-				active:     cfg.DefaultProvider == def.Name,
-				category:   "International",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// Local
-	if local, ok := grouped["Local"]; ok {
-		for _, def := range local {
-			p := cfg.GetProvider(def.Name)
-			configured := p != nil
-			item := ProviderItem{
-				definition: def,
-				configured: configured,
-				active:     cfg.DefaultProvider == def.Name,
-				category:   "Local",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// Add existing custom providers
-	for _, p := range cfg.Providers {
-		if p.Type == config.ProviderTypeCustom {
-			// Create a definition for the custom provider
-			def := &providers.Definition{
-				Name:        p.Name,
-				DisplayName: p.DisplayName,
-				Description: fmt.Sprintf("Custom %s endpoint", p.APIType),
-				Type:        p.Type,
-				BaseURL:     p.BaseURL,
-			}
-			item := ProviderItem{
-				definition: def,
-				configured: true,
-				active:     cfg.DefaultProvider == p.Name,
-				category:   "Custom",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// Sort items: native always first, then active, then configured, then by category, then by name
-	sort.Slice(items, func(i, j int) bool {
-		itemI := items[i].(ProviderItem)
-		itemJ := items[j].(ProviderItem)
-
-		// Native provider is always pinned to the top
-		iNative := itemI.definition != nil && itemI.definition.Name == "native"
-		jNative := itemJ.definition != nil && itemJ.definition.Name == "native"
-		if iNative != jNative {
-			return iNative
-		}
-
-		// Active provider comes next
-		if itemI.active != itemJ.active {
-			return itemI.active && !itemJ.active
-		}
-		// Configured providers come next
-		if itemI.configured != itemJ.configured {
-			return itemI.configured && !itemJ.configured
-		}
-		// Then sort by category priority
-		categoryPriority := map[string]int{
-			"Custom":        0,
-			"Native":        1,
-			"International": 2,
-			"Local":         3,
-		}
-		pi := categoryPriority[itemI.category]
-		pj := categoryPriority[itemJ.category]
-		if pi != pj {
-			return pi < pj
-		}
-		// Finally sort by name
-		return itemI.definition.Name < itemJ.definition.Name
-	})
-
-	// Add "Add New Provider" item at the end
-	addNewItem := ProviderItem{isAddNew: true}
-	items = append(items, addNewItem)
-	providerItems = append(providerItems, addNewItem)
-
-	// Create list
-	delegate := itemDelegate{styles: styles}
-	l := list.New(items, delegate, 0, 0)
+	l := list.New(nil, itemDelegate{styles: styles}, 0, 0)
 	l.Title = ""
 	l.SetShowTitle(false)
 	l.SetShowStatusBar(false)
@@ -330,23 +249,32 @@ func NewModel(cfg *config.Config, secretsMgr *secrets.Manager) *Model {
 		ForceQuit:            key.NewBinding(key.WithKeys("ctrl+c")),
 	}
 
-	return &Model{
-		screen:       ScreenMain,
-		styles:       styles,
-		cfg:          cfg,
-		registry:     registry,
-		secretsMgr:   secretsMgr,
-		list:         l,
-		providerList: providerItems,
+	m := &Model{
+		tierInputs: make([]string, tierFieldCount),
+		screen:     ScreenMain,
+		styles:     styles,
+		cfg:        cfg,
+		registry:   providers.NewRegistry(),
+		secretsMgr: secretsMgr,
+		list:       l,
 	}
+	m.refreshProviderList()
+	return m
 }
 
-// SetCompact enables compact mode for smaller terminals
+// compactHeightThreshold is the terminal height below which compact styles apply.
+const compactHeightThreshold = 24
+
+// SetCompact switches between compact and default styles. The list delegate
+// holds its own copy of the styles, so it is replaced too.
 func (m *Model) SetCompact(compact bool) {
 	m.compact = compact
 	if compact {
 		m.styles = CompactStyles()
+	} else {
+		m.styles = DefaultStyles()
 	}
+	m.list.SetDelegate(itemDelegate{styles: m.styles})
 }
 
 // SetOnProviderSelect sets the callback for provider selection
@@ -359,121 +287,103 @@ func (m *Model) SetOnConfigDone(fn func() error) {
 	m.onConfigDone = fn
 }
 
-// refreshProviderList rebuilds the list items from current config state
+// categoryPriority orders provider categories in the list.
+var categoryPriority = map[string]int{
+	"Custom": 0, "Native": 1, "International": 2, "Local": 3,
+}
+
+// unsupportedDescription marks a config entry that can't launch.
+const unsupportedDescription = "OpenAI-compatible - unsupported, edit to fix"
+
+// refreshProviderList rebuilds the list items from current config state.
+// Registry providers come first; config entries whose name matches a registry
+// provider are represented by that registry item, so none appears twice.
 func (m *Model) refreshProviderList() {
-	var items []list.Item
-	providerItems := []ProviderItem{}
+	var providerItems []ProviderItem
 	grouped := m.registry.GroupedList()
 
-	// Native group
-	if native, ok := grouped["Native"]; ok {
-		for _, def := range native {
-			needsKey := def.Name != "native"
-			configured := !needsKey
-			if needsKey {
-				p := m.cfg.GetProvider(def.Name)
-				configured = p != nil && p.IsConfigured()
+	for _, category := range []string{"Native", "International", "Local"} {
+		for _, def := range grouped[category] {
+			configured := def.Name == "native"
+			if p := m.cfg.GetProvider(def.Name); p != nil {
+				configured = p.IsConfigured()
 			}
-			item := ProviderItem{
+			providerItems = append(providerItems, ProviderItem{
 				definition: def,
 				configured: configured,
 				active:     m.cfg.DefaultProvider == def.Name || (m.cfg.DefaultProvider == "" && def.Name == "native"),
-				category:   "Native",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
+				category:   category,
+			})
 		}
 	}
 
-	// International
-	if intl, ok := grouped["International"]; ok {
-		for _, def := range intl {
-			p := m.cfg.GetProvider(def.Name)
-			configured := p != nil && p.IsConfigured()
-			item := ProviderItem{
-				definition: def,
-				configured: configured,
-				active:     m.cfg.DefaultProvider == def.Name,
-				category:   "International",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// Local
-	if local, ok := grouped["Local"]; ok {
-		for _, def := range local {
-			p := m.cfg.GetProvider(def.Name)
-			configured := p != nil
-			item := ProviderItem{
-				definition: def,
-				configured: configured,
-				active:     m.cfg.DefaultProvider == def.Name,
-				category:   "Local",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
-		}
-	}
-
-	// Custom providers
+	// Config entries with no registry definition: custom providers, plus any
+	// provider a past release shipped and has since dropped.
 	for _, p := range m.cfg.Providers {
-		if p.Type == config.ProviderTypeCustom {
-			def := &providers.Definition{
-				Name:        p.Name,
-				DisplayName: p.DisplayName,
-				Description: fmt.Sprintf("Custom %s endpoint", p.APIType),
-				Type:        p.Type,
-				BaseURL:     p.BaseURL,
-			}
-			item := ProviderItem{
-				definition: def,
-				configured: true,
-				active:     m.cfg.DefaultProvider == p.Name,
-				category:   "Custom",
-			}
-			items = append(items, item)
-			providerItems = append(providerItems, item)
+		if _, ok := m.registry.Get(p.Name); ok {
+			continue
 		}
+		providerItems = append(providerItems, ProviderItem{
+			definition: definitionFromConfig(p),
+			configured: p.IsConfigured(),
+			active:     m.cfg.DefaultProvider == p.Name,
+			category:   "Custom",
+		})
 	}
 
 	// Sort: native always first, then active, then configured, then by category, then by name
-	sort.Slice(items, func(i, j int) bool {
-		itemI := items[i].(ProviderItem)
-		itemJ := items[j].(ProviderItem)
-
-		// Native provider is always pinned to the top
-		iNative := itemI.definition != nil && itemI.definition.Name == "native"
-		jNative := itemJ.definition != nil && itemJ.definition.Name == "native"
-		if iNative != jNative {
-			return iNative
+	sort.SliceStable(providerItems, func(i, j int) bool {
+		a, b := providerItems[i], providerItems[j]
+		if aNative, bNative := a.definition.Name == "native", b.definition.Name == "native"; aNative != bNative {
+			return aNative
 		}
-
-		if itemI.active != itemJ.active {
-			return itemI.active && !itemJ.active
+		if a.active != b.active {
+			return a.active
 		}
-		if itemI.configured != itemJ.configured {
-			return itemI.configured && !itemJ.configured
+		if a.configured != b.configured {
+			return a.configured
 		}
-		categoryPriority := map[string]int{
-			"Custom": 0, "Native": 1, "International": 2, "Local": 3,
+		if pa, pb := categoryPriority[a.category], categoryPriority[b.category]; pa != pb {
+			return pa < pb
 		}
-		pi := categoryPriority[itemI.category]
-		pj := categoryPriority[itemJ.category]
-		if pi != pj {
-			return pi < pj
-		}
-		return itemI.definition.Name < itemJ.definition.Name
+		return a.definition.Name < b.definition.Name
 	})
 
-	// Add "Add New Provider" at the end
-	addNewItem := ProviderItem{isAddNew: true}
-	items = append(items, addNewItem)
-	providerItems = append(providerItems, addNewItem)
+	providerItems = append(providerItems, ProviderItem{isAddNew: true})
 
+	items := make([]list.Item, len(providerItems))
+	for i, item := range providerItems {
+		items[i] = item
+	}
 	m.list.SetItems(items)
 	m.providerList = providerItems
+}
+
+// definitionFromConfig builds a list definition for a config entry that has
+// no registry definition.
+func definitionFromConfig(p *config.Provider) *providers.Definition {
+	description := p.Description
+	switch {
+	case p.Type == config.ProviderTypeCustom && p.APIType == config.APITypeOpenAI:
+		description = unsupportedDescription
+	case description == "" && p.Type == config.ProviderTypeCustom:
+		description = customProviderDescription
+	}
+	displayName := p.DisplayName
+	if displayName == "" {
+		displayName = p.Name
+	}
+	return &providers.Definition{
+		Name:          p.Name,
+		DisplayName:   displayName,
+		Description:   description,
+		Type:          p.Type,
+		BaseURL:       p.BaseURL,
+		DefaultModel:  p.DefaultModel,
+		ModelMappings: p.ModelMappings,
+		AuthToken:     p.AuthToken,
+		KeyEnvVar:     p.KeyEnvVar,
+	}
 }
 
 // Init initialises the model
@@ -499,9 +409,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.list.SetSize(listWidth, listHeight)
 
-		// Switch to compact mode for small terminals
-		if msg.Height < 24 {
-			m.SetCompact(true)
+		if compact := msg.Height < compactHeightThreshold; compact != m.compact {
+			m.SetCompact(compact)
 		}
 
 	case modelsFetchedMsg:
@@ -511,20 +420,35 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.modelFetching = false
+		m.cancelFetch()
+		pending := m.pickerPending
+		m.pickerPending = false
 		if msg.err != nil {
 			m.modelFetchErr = msg.err.Error()
 		} else {
+			// Non-nil even when empty, so focus changes don't refetch
 			m.fetchedModels = msg.models
-			// Only open the picker if focus is still on the model field, so a
-			// completed fetch never grabs keystrokes on the API key field.
-			if len(msg.models) > 0 && m.isOnModelField() {
-				m.modelPickerOpen = true
-				m.modelPickerIdx = 0
+			if m.fetchedModels == nil {
+				m.fetchedModels = []models.ModelInfo{}
+			}
+			// Only open the picker when asked for and focus is still on a
+			// model field, so a completed fetch never grabs keystrokes.
+			if len(msg.models) > 0 && pending && m.isOnModelField() {
+				m.openPicker()
 			}
 		}
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.PasteMsg:
+		if m.screen != ScreenMain {
+			m.paste(msg.Content)
+			return m, nil
+		}
+
+	case tea.KeyPressMsg:
+		if m.confirmSave {
+			return m.answerSave(msg)
+		}
 		switch m.screen {
 		case ScreenMain:
 			return m.updateMainScreen(msg)
@@ -534,6 +458,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateAPIKeyInput(msg)
 		case ScreenCustomProvider:
 			return m.updateCustomProvider(msg)
+		case ScreenModelTiers:
+			return m.updateModelTiers(msg)
 		case ScreenSuccess:
 			return m.updateSuccessScreen(msg)
 		case ScreenError:
@@ -550,8 +476,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// View renders the UI
-func (m *Model) View() string {
+// View renders the UI full screen. The mouse is left uncaptured so the
+// terminal's own text selection keeps working.
+func (m *Model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	return v
+}
+
+// paste types pasted text (Bubble Tea delivers it apart from key presses) into
+// the picker's filter when it's open, otherwise into the focused form field.
+func (m *Model) paste(text string) {
+	if m.confirmSave {
+		return
+	}
+	switch m.screen {
+	case ScreenProviderConfig, ScreenAPIKeyInput, ScreenCustomProvider, ScreenModelTiers:
+		if m.modelPickerOpen {
+			m.filterPicker(text)
+			return
+		}
+		m.insertText(text)
+	}
+}
+
+// render returns the current screen.
+func (m *Model) render() string {
 	if m.width == 0 {
 		return "Initializing..."
 	}
@@ -567,6 +517,8 @@ func (m *Model) View() string {
 		content = m.viewAPIKeyInput()
 	case ScreenCustomProvider:
 		content = m.viewCustomProvider()
+	case ScreenModelTiers:
+		content = m.viewModelTiers()
 	case ScreenSuccess:
 		content = m.viewSuccess()
 	case ScreenError:
@@ -575,7 +527,7 @@ func (m *Model) View() string {
 		content = m.viewMainScreen()
 	}
 
-	return m.styles.App.Render(content)
+	return m.styles.App.Render(m.fitHeight(content, m.height-m.styles.App.GetVerticalFrameSize()))
 }
 
 // IsDone returns true if the TUI is done

@@ -4,28 +4,50 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/sammcj/skint/internal/config"
+	"charm.land/lipgloss/v2"
 )
 
-// renderModelPicker renders the model picker as a bordered overlay.
+// renderModelPicker renders the model picker, or its fetch status, under the
+// focused model field, marked as part of the focused area so it scrolls into
+// view with the field.
 func (m *Model) renderModelPicker() string {
+	s := m.modelPickerContent()
+	if s == "" {
+		return ""
+	}
+	return strings.TrimSuffix(s, "\n") + focusEnd + "\n"
+}
+
+// modelPickerContent renders the model picker as a bordered overlay.
+func (m *Model) modelPickerContent() string {
 	if m.modelFetching {
-		return m.styles.Dimmed.Render("  Fetching models...")
+		return m.styles.Dimmed.Render("  Fetching models...") + "\n"
 	}
 	if m.modelFetchErr != "" {
-		return m.styles.Dimmed.Render("  Could not fetch models: " + m.modelFetchErr)
+		return m.styles.Dimmed.Render("  Could not fetch models: "+m.modelFetchErr+"\n  Type the model ID instead; ctrl+f retries.") + "\n"
+	}
+	if m.fetchedModels != nil && len(m.fetchedModels) == 0 && m.isOnModelField() {
+		return m.styles.Dimmed.Render("  No models listed by this provider; type the model ID.") + "\n"
 	}
 	if !m.modelPickerOpen || len(m.fetchedModels) == 0 {
 		return ""
 	}
 
+	pickerWidth := max(m.width-16, 30)
 	filtered := m.filteredModels()
+
+	// The filter gets its own input line so it's clear the list is narrowed
+	// by what was typed, and by nothing else
+	titleLine := m.styles.PickerBoxTitle.Render("Available Models") +
+		m.styles.Dimmed.Render(fmt.Sprintf(" (%d)  type to filter", len(m.fetchedModels)))
+	if m.pickerFilter != "" {
+		titleLine = m.styles.InputPrompt.Render("Filter: ") + m.styles.Value.Render(m.pickerFilter) +
+			m.styles.InputPrompt.Render("_") +
+			m.styles.Dimmed.Render(fmt.Sprintf("  %d of %d models match", len(filtered), len(m.fetchedModels)))
+	}
 	if len(filtered) == 0 {
-		content := m.styles.Dimmed.Render("No models match filter")
-		pickerWidth := m.width - 16
-		pickerWidth = max(pickerWidth, 30)
-		return m.styles.PickerBox.Width(pickerWidth).Render(content) + "\n"
+		content := m.styles.Dimmed.Render(fmt.Sprintf("No models match. Enter uses %q as the model ID.", m.pickerFilter))
+		return m.styles.PickerBox.Width(pickerWidth).Render(titleLine+"\n"+content) + "\n"
 	}
 
 	var inner strings.Builder
@@ -45,9 +67,16 @@ func (m *Model) renderModelPicker() string {
 		}
 	}
 
+	current := m.pickerCurrent()
 	for i := start; i < end; i++ {
 		mi := filtered[i]
 		label := mi.Label()
+		switch {
+		case strings.EqualFold(mi.ID, current):
+			label += "  (current)"
+		case m.isSuggested(mi.ID):
+			label += "  (suggested)"
+		}
 		if i == m.modelPickerIdx {
 			inner.WriteString(m.styles.ListSelected.Render("> " + label))
 		} else {
@@ -60,18 +89,19 @@ func (m *Model) renderModelPicker() string {
 
 	if len(filtered) > maxPickerVisible {
 		inner.WriteString("\n")
-		inner.WriteString(m.styles.Dimmed.Render(fmt.Sprintf("(%d/%d shown, type to filter)", min(maxPickerVisible, len(filtered)), len(filtered))))
+		inner.WriteString(m.styles.Dimmed.Render(fmt.Sprintf("(%d of %d shown, scroll with ↑/↓)", maxPickerVisible, len(filtered))))
 	}
 
-	// Title line
-	titleLine := m.styles.PickerBoxTitle.Render("Available Models")
-	if filterVal := m.getModelValue(); filterVal != "" {
-		titleLine += m.styles.Dimmed.Render(fmt.Sprintf(" [filter: %s]", filterVal))
-	}
-
-	pickerWidth := m.width - 16
-	pickerWidth = max(pickerWidth, 30)
 	return m.styles.PickerBox.Width(pickerWidth).Render(titleLine+"\n"+inner.String()) + "\n"
+}
+
+// renderMainModelPicker renders the picker under a form's main model field
+// while that field has focus; a tier field renders its own.
+func (m *Model) renderMainModelPicker() string {
+	if m.inputFocus != m.modelFieldIndex() {
+		return ""
+	}
+	return m.renderModelPicker()
 }
 
 // renderFormField renders a single form field with consistent container styling.
@@ -90,6 +120,9 @@ func (m *Model) renderFormField(label, value, hint string, focusIdx int, require
 		reqIndicator = m.styles.Error.Render("*")
 	}
 
+	if m.inputFocus == focusIdx {
+		b.WriteString(focusStart)
+	}
 	b.WriteString(labelStyle.Render(label) + reqIndicator)
 	b.WriteString("\n")
 
@@ -114,6 +147,9 @@ func (m *Model) renderFormField(label, value, hint string, focusIdx int, require
 			))
 		}
 	}
+	if m.inputFocus == focusIdx {
+		b.WriteString(focusEnd)
+	}
 	b.WriteString("\n")
 
 	return b.String()
@@ -122,15 +158,28 @@ func (m *Model) renderFormField(label, value, hint string, focusIdx int, require
 // modelPickerHelpHint returns help text for the model picker based on current state.
 func (m *Model) modelPickerHelpHint() string {
 	if m.modelPickerOpen {
-		return "↑/↓: select model • enter: confirm • esc: close • type: filter"
+		if m.pickerFilter != "" {
+			return "↑/↓: select • enter: use model • backspace: edit filter • esc: close • tab: next field"
+		}
+		return "↑/↓: select • enter: use model • type: filter • esc: close and type freely • tab: next field"
 	}
-	if m.isOnModelField() && len(m.fetchedModels) > 0 {
-		return "ctrl+f: re-fetch models"
+	if !m.isOnModelField() {
+		return ""
 	}
-	if m.isOnModelField() {
-		return "ctrl+f: fetch models"
+	var hint string
+	switch n := len(m.fetchedModels); {
+	case n > 0:
+		hint = fmt.Sprintf("enter: choose from %d models • type: enter an ID • ctrl+f: re-fetch", n)
+	case m.modelFetching:
+		hint = "enter: choose once the models load • type: enter an ID"
+	default:
+		hint = "type: enter an ID • ctrl+f: fetch models"
 	}
-	return ""
+	// "-" only means unset on its own, so offer it on an empty field
+	if _, ok := m.focusedTier(); ok && m.getModelValue() == "" {
+		hint += " • -: not set"
+	}
+	return hint
 }
 
 func (m *Model) viewMainScreen() string {
@@ -171,7 +220,7 @@ func (m *Model) viewMainScreen() string {
 
 	// Two-line help bar
 	navHelp := m.styles.Help.Render("↑/k ↓/j navigate  enter select  esc back")
-	actHelp := m.styles.Help.Render("e edit  a/c add custom  u launch  t test  q quit")
+	actHelp := m.styles.Help.Render("e edit  m model tiers  a/c add custom  u launch  t test  q quit")
 	b.WriteString(m.styles.Footer.Render(navHelp + "\n" + actHelp))
 
 	return b.String()
@@ -217,39 +266,23 @@ func (m *Model) viewProviderConfig() string {
 	}{
 		{"Base URL", m.localProviderURL, 0, m.selectedProvider.BaseURL, true},
 		{"Auth Token", m.localProviderAuthToken, 1, "optional", false},
-		{"Model", m.localProviderModel, 2, "e.g., qwen3-coder", false},
+		{"Main model", m.localProviderModel, 2, "e.g., qwen3-coder", true},
 	}
 
 	for _, f := range fields {
 		b.WriteString(m.renderFormField(f.label, f.value, f.hint, f.focus, f.req, false, inputWidth))
 
-		// Render model picker after the model field
+		// Render model picker and tier fields after the main model field
 		if f.focus == 2 {
-			pickerView := m.renderModelPicker()
-			if pickerView != "" {
-				b.WriteString(pickerView)
-			}
+			b.WriteString(m.renderMainModelPicker())
+			b.WriteString(m.renderFormTiers())
 		}
 		b.WriteString("\n")
 	}
 
 	// Error message
-	if m.inputError != "" {
-		b.WriteString(m.styles.Error.Render("✗ " + m.inputError))
-		b.WriteString("\n")
-	}
-
 	// Two-line help
-	navHelp := m.styles.Help.Render("↑/↓/tab navigate  enter save  esc back")
-	actHelp := ""
-	if hint := m.modelPickerHelpHint(); hint != "" {
-		actHelp = m.styles.Help.Render(hint)
-	}
-	helpContent := navHelp
-	if actHelp != "" {
-		helpContent += "\n" + actHelp
-	}
-	b.WriteString(m.styles.Footer.Render(helpContent))
+	b.WriteString(m.formHelp("back"))
 
 	return b.String()
 }
@@ -284,7 +317,7 @@ Usage:
 Setup:
   1. Build llama.cpp: https://github.com/ggml-org/llama.cpp
   2. Start server:
-     ./llama-server --model <model.gguf> --port 8000 --jinja
+     ./llama-server --model <model.gguf> --port 9931 --jinja
 
 Usage:
   skint use llamacpp --model <model-name>`
@@ -331,38 +364,27 @@ func (m *Model) viewAPIKeyInput() string {
 	}
 	b.WriteString(m.renderFormField("API Key", masked, emptyPlaceholder, 0, apiKeyRequired, true, inputWidth))
 
-	// Model field
-	modelRequired := m.selectedProvider.DefaultModel == "" && len(m.selectedProvider.ModelMappings) == 0
+	// Model field: holds only an override; the placeholder shows what an
+	// empty field falls back to
+	defaultModel := m.selectedProvider.DefaultModel
+	if p := m.cfg.GetProvider(m.selectedProvider.Name); p != nil {
+		defaultModel = p.DefaultModel
+	}
 	modelHint := "e.g., anthropic/claude-sonnet-4"
-	if m.selectedProvider.DefaultModel != "" {
-		modelHint = m.selectedProvider.DefaultModel
+	switch {
+	case defaultModel != "":
+		modelHint = "default: " + defaultModel
+	case !modelRequired(m.selectedProvider):
+		modelHint = "Claude Code default"
 	}
-	b.WriteString(m.renderFormField("Model", m.modelInput, modelHint, 1, modelRequired, false, inputWidth))
-
-	// Model picker
-	pickerView := m.renderModelPicker()
-	if pickerView != "" {
-		b.WriteString(pickerView)
-	}
+	b.WriteString(m.renderFormField("Main model", m.modelInput, modelHint, 1, modelRequired(m.selectedProvider), false, inputWidth))
+	b.WriteString(m.renderMainModelPicker())
+	b.WriteString(m.renderFormTiers())
 	b.WriteString("\n")
 
 	// Error message
-	if m.inputError != "" {
-		b.WriteString(m.styles.Error.Render("✗ " + m.inputError))
-		b.WriteString("\n")
-	}
-
 	// Two-line help
-	navHelp := m.styles.Help.Render("↑/↓/tab navigate  enter save  esc cancel")
-	actHelp := ""
-	if hint := m.modelPickerHelpHint(); hint != "" {
-		actHelp = m.styles.Help.Render(hint)
-	}
-	helpContent := navHelp
-	if actHelp != "" {
-		helpContent += "\n" + actHelp
-	}
-	b.WriteString(m.styles.Footer.Render(helpContent))
+	b.WriteString(m.formHelp("cancel"))
 
 	return b.String()
 }
@@ -381,12 +403,7 @@ func (m *Model) viewSuccess() string {
 	b.WriteString("\n\n")
 
 	// Next steps
-	providerName := ""
-	if m.selectedProvider != nil {
-		providerName = m.selectedProvider.Name
-	} else if m.customProviderName != "" {
-		providerName = m.customProviderName
-	}
+	providerName := m.successProviderName()
 	if providerName != "" {
 		next := m.styles.Box.Width(m.width - 8).Render(
 			m.styles.BoxTitle.Render("Next Steps") + "\n" +
@@ -446,7 +463,7 @@ func (m *Model) viewCustomProvider() string {
 	var b strings.Builder
 
 	// Check if editing or adding
-	existingProvider := m.cfg.GetProvider(m.customProviderName)
+	existingProvider := m.cfg.GetProvider(m.customOriginalName)
 	isEditing := existingProvider != nil
 
 	// Compact header with breadcrumb
@@ -463,14 +480,19 @@ func (m *Model) viewCustomProvider() string {
 	// Instructions box
 	instructions := m.styles.Box.Width(m.width - 8).Render(
 		m.styles.BoxTitle.Render("Configuration Guide") + "\n" +
-			m.styles.Dimmed.Render("Configure any OpenAI or Anthropic compatible API endpoint.") + "\n\n" +
+			m.styles.Dimmed.Render("Claude Code only speaks the Anthropic Messages API (/v1/messages).") + "\n" +
+			m.styles.Dimmed.Render("For an OpenAI-only endpoint, put a translating proxy such as LiteLLM in front of it.") + "\n\n" +
 			m.styles.Label.Render("Examples:") + "\n" +
-			"  • OpenAI: " + m.styles.Info.Render("https://api.openai.com") + " → /v1/chat/completions\n" +
-			"  • Anthropic: " + m.styles.Info.Render("https://api.anthropic.com") + " → /messages\n" +
-			"  • Local: " + m.styles.Info.Render("http://localhost:8000") + " → your custom endpoint",
+			"  • LiteLLM proxy: " + m.styles.Info.Render("http://localhost:4000") + "\n" +
+			"  • Hosted gateway: " + m.styles.Info.Render("https://gateway.example.com/anthropic"),
 	)
 	b.WriteString(instructions)
 	b.WriteString("\n\n")
+
+	if isUnsupported(existingProvider) {
+		b.WriteString(m.styles.Warning.Render("! This provider is set to the OpenAI API type, which Claude Code can't use.") + "\n")
+		b.WriteString(m.styles.Dimmed.Render("  Saving switches it to Anthropic: check the base URL serves /v1/messages.") + "\n\n")
+	}
 
 	// Form fields with consistent containers
 	inputWidth := m.width - 20
@@ -502,49 +524,24 @@ func (m *Model) viewCustomProvider() string {
 		{"Display Name", m.customProviderDisplay, 1, "optional", false, false},
 		{"Base URL", m.customProviderURL, 2, "https://api.example.com", false, true},
 		{"API Key", maskedAPIKey, 3, apiKeyHint, true, false},
-		{"Model", m.customProviderModel, 4, "e.g., gpt-4o, claude-3-sonnet", false, true},
-		{"API Type", m.customProviderAPIType, 5, "↑/↓ to change", false, true},
+		{"Main model", m.customProviderModel, 4, "model ID the endpoint serves", false, true},
 	}
 
 	for _, f := range fields {
 		b.WriteString(m.renderFormField(f.label, f.value, f.hint, f.focus, f.req, f.isMasked, inputWidth))
 
-		// Render model picker after the model field
+		// Render model picker and tier fields after the main model field
 		if f.focus == 4 {
-			pickerView := m.renderModelPicker()
-			if pickerView != "" {
-				b.WriteString(pickerView)
-			}
+			b.WriteString(m.renderMainModelPicker())
+			b.WriteString(m.renderFormTiers())
 		}
 	}
 
-	// API Type explanation
-	apiTypeBox := m.styles.Box.Width(m.width - 8).Render(
-		m.styles.Label.Render("API Type: ") +
-			m.styles.Success.Render("• ") + m.styles.Info.Render(config.APITypeAnthropic) + m.styles.Dimmed.Render(" (messages endpoint)   ") +
-			m.styles.Success.Render("• ") + m.styles.Info.Render(config.APITypeOpenAI) + m.styles.Dimmed.Render(" (/v1/chat/completions)"),
-	)
-	b.WriteString(apiTypeBox)
-
 	// Error message
-	if m.inputError != "" {
-		b.WriteString("\n")
-		b.WriteString(m.styles.Error.Render("✗ " + m.inputError))
-	}
-
 	b.WriteString("\n")
 
 	// Two-line help
-	navHelp := m.styles.Help.Render("↑/↓/tab navigate  enter submit  esc cancel")
-	actHelp := ""
-	if hint := m.modelPickerHelpHint(); hint != "" {
-		actHelp = m.styles.Help.Render(hint)
-	}
-	helpContent := navHelp
-	if actHelp != "" {
-		helpContent += "\n" + actHelp
-	}
-	b.WriteString(m.styles.Footer.Render(helpContent))
+	b.WriteString(m.formHelp("cancel"))
 
 	return b.String()
 }

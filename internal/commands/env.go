@@ -3,9 +3,11 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strings"
+	"maps"
+	"slices"
 
+	"github.com/sammcj/skint/internal/config"
+	"github.com/sammcj/skint/internal/launcher"
 	"github.com/sammcj/skint/internal/providers"
 	"github.com/spf13/cobra"
 )
@@ -38,7 +40,7 @@ func runEnv(cmd *cobra.Command, args []string) error {
 
 	unset, _ := cmd.Flags().GetBool("unset")
 	if unset {
-		return printUnsetStatements()
+		return printUnsetStatements(cmd, cc)
 	}
 
 	// Determine which provider to use
@@ -49,8 +51,10 @@ func runEnv(cmd *cobra.Command, args []string) error {
 
 	if providerName == "" || providerName == "native" {
 		// Native Anthropic - no env vars needed, just unset any existing ones
-		fmt.Println("# skint: using native Anthropic (no env overrides)")
-		return printUnsetStatements()
+		if cc.Cfg.OutputFormat == config.FormatHuman {
+			fmt.Fprintln(cmd.OutOrStdout(), "# skint: using native Anthropic (no env overrides)")
+		}
+		return printUnsetStatements(cmd, cc)
 	}
 
 	// Resolve provider config and load API key
@@ -65,62 +69,38 @@ func runEnv(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create provider %s: %w", providerName, err)
 	}
 
-	// Get env vars
-	envVars := provider.GetEnvVars()
-
-	// Print in sorted order for deterministic output
-	keys := make([]string, 0, len(envVars))
-	for k := range envVars {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	envVars := launcher.ProviderVars(provider)
+	extras := launcher.EnvExtras(cc.Cfg)
 
 	switch cc.Cfg.OutputFormat {
-	case "json":
-		data := make(map[string]string)
-		for _, k := range keys {
-			data[k] = envVars[k]
-		}
+	case config.FormatJSON:
 		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
-		return enc.Encode(data)
-	case "plain":
-		for _, k := range keys {
+		return enc.Encode(envVars)
+	case config.FormatPlain:
+		for _, k := range slices.Sorted(maps.Keys(envVars)) {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s=%s\n", k, envVars[k])
 		}
 	default:
-		fmt.Printf("# skint: provider %s\n", provider.DisplayName())
-		for _, k := range keys {
-			v := envVars[k]
-			if v == "" {
-				fmt.Printf("unset %s\n", k)
-			} else {
-				// Escape single quotes for safe shell eval
-				escaped := strings.ReplaceAll(v, "'", "'\"'\"'")
-				fmt.Printf("export %s='%s'\n", k, escaped)
-			}
-		}
+		fmt.Fprintf(cmd.OutOrStdout(), "# skint: provider %s\n", provider.DisplayName())
+		fmt.Fprint(cmd.OutOrStdout(), launcher.ShellExports(envVars, extras...))
 	}
 
 	return nil
 }
 
-func printUnsetStatements() error {
-	vars := []string{
-		"ANTHROPIC_BASE_URL",
-		"ANTHROPIC_AUTH_TOKEN",
-		"ANTHROPIC_API_KEY",
-		"ANTHROPIC_MODEL",
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL",
-		"ANTHROPIC_DEFAULT_SONNET_MODEL",
-		"ANTHROPIC_DEFAULT_OPUS_MODEL",
-		"ANTHROPIC_SMALL_FAST_MODEL",
-		"OPENAI_BASE_URL",
-		"OPENAI_API_KEY",
-		"OPENAI_MODEL",
+// printUnsetStatements clears every variable skint may have exported.
+func printUnsetStatements(cmd *cobra.Command, cc *CmdContext) error {
+	vars := slices.Concat(launcher.ProviderEnvVars, launcher.EnvExtras(cc.Cfg))
+	slices.Sort(vars)
+	vars = slices.Compact(vars)
+	if cc.Cfg.OutputFormat == config.FormatJSON {
+		enc := json.NewEncoder(cmd.OutOrStdout())
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string][]string{"unset": vars})
 	}
 	for _, v := range vars {
-		fmt.Printf("unset %s\n", v)
+		fmt.Fprintf(cmd.OutOrStdout(), "unset %s\n", v)
 	}
 	return nil
 }

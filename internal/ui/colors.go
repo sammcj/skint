@@ -1,4 +1,4 @@
-// Package ui provides simple non-interactive CLI components (colours, menus, prompts).
+// Package ui provides simple CLI output components (colours, confirmations, spinners).
 // It uses fatih/color for terminal colour output, which is separate from lipgloss
 // used in the TUI package. fatih/color is suited for streaming CLI output (Printf-style),
 // while lipgloss is designed for Bubble Tea's immediate-mode rendering.

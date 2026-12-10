@@ -3,25 +3,16 @@ package tui
 import (
 	"fmt"
 	"net/http"
-	"os"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/secrets"
 )
 
-// RunConfigTUI runs the configuration TUI and returns the result
-func RunConfigTUI(cfg *config.Config, secretsMgr *secrets.Manager) (*ConfigResult, error) {
-	model := NewModel(cfg, secretsMgr)
-
-	p := tea.NewProgram(
-		model,
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
-	)
-
-	finalModel, err := p.Run()
+// runProgram runs model; its View sets full screen.
+func runProgram(model *Model) (*ConfigResult, error) {
+	finalModel, err := tea.NewProgram(model).Run()
 	if err != nil {
 		return nil, fmt.Errorf("TUI error: %w", err)
 	}
@@ -35,6 +26,7 @@ func RunConfigTUI(cfg *config.Config, secretsMgr *secrets.Manager) (*ConfigResul
 		Done:             m.IsDone(),
 		Action:           m.GetResultAction(),
 		SelectedProvider: m.GetSelectedProvider(),
+		StaleKeys:        m.staleKeys,
 	}, nil
 }
 
@@ -43,6 +35,7 @@ type ConfigResult struct {
 	Done             bool
 	Action           string // "", "test", "launch"
 	SelectedProvider string
+	StaleKeys        []string // secret names to delete once the config is saved
 }
 
 // LaunchFunc is called to launch claude with a specific provider.
@@ -52,16 +45,39 @@ type LaunchFunc func(providerName string) error
 // RunInteractive runs the full interactive TUI for configuration.
 // Loops back to the TUI after test actions; exits on quit or launch.
 func RunInteractive(cfg *config.Config, secretsMgr *secrets.Manager, saveFn func() error, launchFn LaunchFunc) error {
+	return runLoop(func() *Model { return NewModel(cfg, secretsMgr) }, cfg, secretsMgr, saveFn, launchFn)
+}
+
+// RunInteractiveFor is RunInteractive opened on one provider's config screen.
+// providerName "custom" opens the add-custom-provider form. Returns an error,
+// without starting the TUI, for an unknown provider.
+func RunInteractiveFor(cfg *config.Config, secretsMgr *secrets.Manager, providerName string, saveFn func() error, launchFn LaunchFunc) error {
+	if err := NewModel(cfg, secretsMgr).openProvider(providerName); err != nil {
+		return err
+	}
+	newModel := func() *Model {
+		m := NewModel(cfg, secretsMgr)
+		_ = m.openProvider(providerName)
+		return m
+	}
+	return runLoop(newModel, cfg, secretsMgr, saveFn, launchFn)
+}
+
+func runLoop(newModel func() *Model, cfg *config.Config, secretsMgr *secrets.Manager, saveFn func() error, launchFn LaunchFunc) error {
 	for {
-		result, err := RunConfigTUI(cfg, secretsMgr)
+		result, err := runProgram(newModel())
 		if err != nil {
 			return err
 		}
 
-		// Save config if modified
-		if saveFn != nil && result.Done {
+		if result.Done {
 			if err := saveFn(); err != nil {
 				return fmt.Errorf("failed to save config: %w", err)
+			}
+			// A rename stored the key under the new name; the old secret is
+			// only safe to delete now the config no longer points at it.
+			for _, name := range result.StaleKeys {
+				_ = secretsMgr.Delete(name)
 			}
 		}
 
@@ -141,43 +157,4 @@ func runProviderTests(cfg *config.Config) {
 	fmt.Println()
 	fmt.Println("Press Enter to return to Skint...")
 	_, _ = fmt.Scanln()
-}
-
-// RunProviderPicker runs a simple provider picker and returns the selected provider
-func RunProviderPicker(cfg *config.Config, secretsMgr *secrets.Manager) (string, error) {
-	model := NewModel(cfg, secretsMgr)
-
-	p := tea.NewProgram(
-		model,
-		tea.WithAltScreen(),
-	)
-
-	finalModel, err := p.Run()
-	if err != nil {
-		return "", fmt.Errorf("TUI error: %w", err)
-	}
-
-	m, ok := finalModel.(*Model)
-	if !ok {
-		return "", fmt.Errorf("TUI returned unexpected model type: %T", finalModel)
-	}
-	return m.GetSelectedProvider(), nil
-}
-
-// CheckTerminal checks if the terminal supports the TUI
-func CheckTerminal() bool {
-	if os.Getenv("TERM") == "dumb" {
-		return false
-	}
-
-	stat, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-
-	if (stat.Mode() & os.ModeCharDevice) == 0 {
-		return false
-	}
-
-	return true
 }

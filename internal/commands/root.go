@@ -3,7 +3,6 @@ package commands
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/secrets"
@@ -22,9 +21,7 @@ func NewRootCmd(version string) *RootCmd {
 	var resumeSession string
 	var continueSession bool
 
-	cc := &CmdContext{
-		OutputFormat: "human",
-	}
+	cc := &CmdContext{}
 
 	root := &cobra.Command{
 		Use:   "skint",
@@ -35,6 +32,9 @@ Skint makes it easy to use Claude Code with different LLM providers
 like Z.AI, MiniMax, Kimi, DeepSeek, OpenRouter, and local models via
 Ollama, LM Studio, or llama.cpp.`,
 		Version: version,
+		// main prints the error once; usage text would bury it.
+		SilenceUsage:  true,
+		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			// Ensure context is set before initialize runs
 			cmd.SetContext(context.WithValue(cmd.Context(), ctxKey, cc))
@@ -67,8 +67,8 @@ Ollama, LM Studio, or llama.cpp.`,
 	root.PersistentFlags().BoolVar(&cc.NoInput, "no-input", false, "non-interactive mode")
 	root.PersistentFlags().BoolVar(&cc.NoColor, "no-color", false, "disable colours")
 	root.PersistentFlags().BoolVar(&cc.NoBanner, "no-banner", false, "hide banner")
-	root.PersistentFlags().StringVar(&cc.OutputFormat, "output", "human", "output format: human, json, plain")
-	root.PersistentFlags().StringVar(&cc.BinDir, "bin-dir", "", "binary directory (default is ~/.local/bin on Linux, ~/bin on macOS)")
+	root.PersistentFlags().StringVar(&cc.OutputFormat, "output", "", "output format: human, json, plain (default: output_format from config, else human)")
+	root.PersistentFlags().StringVar(&cc.BinDir, "bin-dir", "", "directory for skint and generated scripts (default $SKINT_BIN, else ~/.local/bin)")
 
 	// Claude passthrough flags
 	root.PersistentFlags().StringVar(&resumeSession, "resume", "", "resume a Claude session by ID")
@@ -79,27 +79,23 @@ Ollama, LM Studio, or llama.cpp.`,
 
 // initialize sets up the configuration and secrets managers
 func initialize(cc *CmdContext) error {
-	// Handle environment variable overrides
-	if os.Getenv("SKINT_VERBOSE") == "1" {
-		cc.Verbose = true
+	// Fail before touching the config so a typo can't trigger an upgrade or
+	// migration prompt first.
+	if cc.OutputFormat != "" && !config.IsOutputFormat(cc.OutputFormat) {
+		return fmt.Errorf("invalid --output %q: must be %s, %s or %s", cc.OutputFormat, config.FormatHuman, config.FormatJSON, config.FormatPlain)
 	}
-	if os.Getenv("SKINT_QUIET") == "1" {
-		cc.Quiet = true
-	}
-	if os.Getenv("SKINT_YES") == "1" {
-		cc.YesMode = true
-	}
-	if os.Getenv("SKINT_NO_INPUT") == "1" {
-		cc.NoInput = true
-	}
-	if os.Getenv("NO_COLOR") != "" {
-		cc.NoColor = true
-	}
-	if os.Getenv("SKINT_NO_BANNER") == "1" {
-		cc.NoBanner = true
-	}
-	if v := os.Getenv("SKINT_OUTPUT_FORMAT"); v != "" {
-		cc.OutputFormat = v
+
+	// Run-only switches. SKINT_NO_COLOR, SKINT_NO_BANNER and
+	// SKINT_OUTPUT_FORMAT map to config fields, so config.Manager applies them.
+	for name, field := range map[string]*bool{
+		"SKINT_VERBOSE":  &cc.Verbose,
+		"SKINT_QUIET":    &cc.Quiet,
+		"SKINT_YES":      &cc.YesMode,
+		"SKINT_NO_INPUT": &cc.NoInput,
+	} {
+		if b, ok := config.EnvBool(name); ok && b {
+			*field = true
+		}
 	}
 
 	// Create config manager
@@ -118,18 +114,17 @@ func initialize(cc *CmdContext) error {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	cc.Cfg = cc.ConfigMgr.Get()
+	// Flags are recorded as overrides so Save never writes them to config.yaml.
+	if err := cc.ConfigMgr.ApplyFlagOverrides(config.FlagOverrides{
+		NoColor:      cc.NoColor,
+		NoBanner:     cc.NoBanner,
+		OutputFormat: cc.OutputFormat,
+	}); err != nil {
+		return err
+	}
 
-	// Apply CLI flags to config
-	if cc.NoColor {
-		cc.Cfg.ColorEnabled = false
-	}
-	if cc.NoBanner {
-		cc.Cfg.NoBanner = true
-	}
-	if cc.OutputFormat != "" {
-		cc.Cfg.OutputFormat = cc.OutputFormat
-	}
+	cc.Cfg = cc.ConfigMgr.Get()
+	showUpgradeNotice(cc)
 
 	// Initialise UI
 	ui.Init(cc.Cfg)

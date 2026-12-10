@@ -201,9 +201,9 @@ func TestNeedsAPIKey(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "custom needs API key",
+			name: "custom key is optional (unauthenticated proxies)",
 			p:    Provider{Name: "my-custom", Type: ProviderTypeCustom, BaseURL: "https://custom.example.com"},
-			want: true,
+			want: false,
 		},
 	}
 

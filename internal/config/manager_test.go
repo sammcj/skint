@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -816,19 +815,14 @@ func TestGetBinDir(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to platform-specific path when SKINT_BIN is unset", func(t *testing.T) {
+	t.Run("falls back to ~/.local/bin on every platform when SKINT_BIN is unset", func(t *testing.T) {
 		t.Setenv("SKINT_BIN", "")
 		got, err := GetBinDir()
 		if err != nil {
 			t.Fatalf("GetBinDir: %v", err)
 		}
 		home, _ := os.UserHomeDir()
-		var want string
-		if runtime.GOOS == "darwin" {
-			want = filepath.Join(home, "bin")
-		} else {
-			want = filepath.Join(home, ".local", "bin")
-		}
+		want := filepath.Join(home, ".local", "bin")
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}

@@ -1,10 +1,16 @@
 package models
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/sammcj/skint/internal/config"
 )
 
 func TestFetchModels_OpenAICompatible(t *testing.T) {
@@ -29,7 +35,7 @@ func TestFetchModels_OpenAICompatible(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "test-key", "some-provider")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeCustom, Name: "some-provider", BaseURL: srv.URL, APIKey: "test-key"})
 	if result.Err != nil {
 		t.Fatalf("unexpected error: %v", result.Err)
 	}
@@ -58,7 +64,7 @@ func TestFetchModels_OpenAICompatible_NoAuth(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "", "lmstudio")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeLocal, Name: "lmstudio", BaseURL: srv.URL})
 	if result.Err != nil {
 		t.Fatalf("unexpected error: %v", result.Err)
 	}
@@ -85,7 +91,7 @@ func TestFetchModels_Ollama(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "", "ollama")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeLocal, Name: "ollama", BaseURL: srv.URL})
 	if result.Err != nil {
 		t.Fatalf("unexpected error: %v", result.Err)
 	}
@@ -109,7 +115,7 @@ func TestFetchModels_Ollama(t *testing.T) {
 }
 
 func TestFetchModels_NativeSkipped(t *testing.T) {
-	result := FetchModels("", "", "native")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeBuiltin, Name: "native"})
 	if result.Err != nil {
 		t.Errorf("unexpected error: %v", result.Err)
 	}
@@ -119,7 +125,7 @@ func TestFetchModels_NativeSkipped(t *testing.T) {
 }
 
 func TestFetchModels_AnthropicSkipped(t *testing.T) {
-	result := FetchModels("", "some-key", "anthropic")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeBuiltin, Name: "anthropic", APIKey: "some-key"})
 	if result.Err != nil {
 		t.Errorf("unexpected error: %v", result.Err)
 	}
@@ -135,7 +141,7 @@ func TestFetchModels_LlamaCppSilentFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "", "llamacpp")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeLocal, Name: "llamacpp", BaseURL: srv.URL})
 	if result.Err != nil {
 		t.Errorf("llamacpp should silently fail, got error: %v", result.Err)
 	}
@@ -150,7 +156,7 @@ func TestFetchModels_HTTPError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "bad-key", "some-provider")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeCustom, Name: "some-provider", BaseURL: srv.URL, APIKey: "bad-key"})
 	if result.Err == nil {
 		t.Error("expected error for 401 response")
 	}
@@ -158,7 +164,7 @@ func TestFetchModels_HTTPError(t *testing.T) {
 
 func TestFetchModels_EmptyBaseURL(t *testing.T) {
 	// Unknown provider with no base URL should return empty
-	result := FetchModels("", "", "unknown-provider")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeCustom, Name: "unknown-provider"})
 	if result.Err != nil {
 		t.Errorf("unexpected error: %v", result.Err)
 	}
@@ -180,7 +186,7 @@ func TestFetchModels_EmptyIDsFiltered(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	result := FetchModels(srv.URL, "", "minimax")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeBuiltin, Name: "minimax", BaseURL: srv.URL})
 	if result.Err != nil {
 		t.Fatalf("unexpected error: %v", result.Err)
 	}
@@ -207,7 +213,7 @@ func TestModelInfo_Label(t *testing.T) {
 }
 
 func TestFetchModels_BaseURLWithV1Suffix(t *testing.T) {
-	// When the base URL already ends with /v1 (e.g. NVIDIA NIM), the fetcher
+	// When the base URL already ends with /v1 (as many gateways use), the fetcher
 	// should not double up the /v1 prefix.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
@@ -216,19 +222,82 @@ func TestFetchModels_BaseURLWithV1Suffix(t *testing.T) {
 			return
 		}
 		resp := map[string]any{
-			"data": []map[string]string{{"id": "nvidia/llama-3.1-nemotron-70b-instruct"}},
+			"data": []map[string]string{{"id": "vendor/some-model"}},
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer srv.Close()
 
-	// Pass baseURL with /v1 suffix, as NVIDIA NIM and similar providers use.
-	result := FetchModels(srv.URL+"/v1", "nvapi-test-key", "nvidia")
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeCustom, Name: "gateway", BaseURL: srv.URL + "/v1", APIKey: "test-key"})
 	if result.Err != nil {
 		t.Fatalf("unexpected error: %v", result.Err)
 	}
-	if len(result.Models) != 1 || result.Models[0].ID != "nvidia/llama-3.1-nemotron-70b-instruct" {
+	if len(result.Models) != 1 || result.Models[0].ID != "vendor/some-model" {
 		t.Errorf("unexpected models: %v", result.Models)
+	}
+}
+
+// A custom provider that reuses a built-in name must not borrow that
+// built-in's strategy: "ollama" here is an Anthropic gateway, not Ollama.
+func TestFetchModels_CustomNamedOllamaUsesOpenAIStrategy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path: %s (expected /v1/models)", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m"}}})
+	}))
+	defer srv.Close()
+
+	result := FetchModels(context.Background(), Target{Type: config.ProviderTypeCustom, Name: "ollama", BaseURL: srv.URL})
+	if result.Err != nil || len(result.Models) != 1 {
+		t.Fatalf("got %v, %v; want one model", result.Models, result.Err)
+	}
+}
+
+func TestFetchModels_ResponseTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"`))
+		_, _ = w.Write([]byte(strings.Repeat("x", maxResponseBytes)))
+		_, _ = w.Write([]byte(`"}]}`))
+	}))
+	defer srv.Close()
+
+	for _, target := range []Target{
+		{Type: config.ProviderTypeCustom, BaseURL: srv.URL},
+		{Type: config.ProviderTypeLocal, Name: "llamacpp", BaseURL: srv.URL},
+	} {
+		result := FetchModels(context.Background(), target)
+		if !errors.Is(result.Err, errResponseTooLarge) {
+			t.Errorf("%s: err = %v, want errResponseTooLarge", target.Name, result.Err)
+		}
+	}
+}
+
+func TestFetchModels_CancelledContextAborts(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan FetchResult, 1)
+	go func() { done <- FetchModels(ctx, Target{Type: config.ProviderTypeCustom, BaseURL: srv.URL}) }()
+	cancel()
+
+	select {
+	case result := <-done:
+		if !errors.Is(result.Err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", result.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetch kept running after its context was cancelled")
 	}
 }

@@ -107,26 +107,35 @@ func (m *Migration) LoadSecrets() (map[string]string, error) {
 	return secrets, nil
 }
 
-// unescape handles bash escape sequences.
-// Order matters: backslash must be processed first to avoid double-unescaping.
+// unescape handles bash escape sequences in a single pass, so the output of
+// one replacement is never read as the start of another (an escaped backslash
+// followed by n stays a backslash and n). Unknown escapes are kept as written.
 func (m *Migration) unescape(s string) string {
-	replacements := []struct{ old, new string }{
-		{`\\`, `\`},
-		{`\"`, `"`},
-		{`\'`, `'`},
-		{`\n`, "\n"},
-		{`\t`, "\t"},
-		{`\$`, `$`},
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch next := s[i+1]; next {
+		case '\\', '"', '\'', '$':
+			b.WriteByte(next)
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(next)
+		}
+		i++
 	}
-
-	for _, r := range replacements {
-		s = strings.ReplaceAll(s, r.old, r.new)
-	}
-
-	return s
+	return b.String()
 }
 
-// ProviderDefinitions maps old provider names to their definitions
+// ProviderDefinitions maps old provider names to the definitions the bash
+// version shipped. Import runs Upgrade afterwards to bring them current.
 var ProviderDefinitions = map[string]OldEntry{
 	"native": {
 		Name:        "native",
@@ -204,6 +213,7 @@ func (m *Migration) Import() (*Config, map[string]string, error) {
 	}
 
 	cfg := NewDefaultConfig()
+	cfg.Version = "1.0"                    // the definitions below are 1.0-era; Upgrade refreshes them
 	keysToStore := make(map[string]string) // provider name -> API key
 
 	// Import built-in providers
@@ -301,6 +311,7 @@ func (m *Migration) Import() (*Config, map[string]string, error) {
 		}
 	}
 
+	Upgrade(cfg)
 	return cfg, keysToStore, nil
 }
 

@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/sammcj/skint/internal/config"
 	"github.com/sammcj/skint/internal/ui"
@@ -37,30 +38,29 @@ func runList(cmd *cobra.Command, args []string) error {
 	// JSON output
 	if cc.Cfg.OutputFormat == config.FormatJSON {
 		type providerJSON struct {
-			Name        string `json:"name"`
-			DisplayName string `json:"display_name"`
-			Type        string `json:"type"`
-			BaseURL     string `json:"base_url,omitempty"`
-			Model       string `json:"model,omitempty"`
-			Configured  bool   `json:"configured"`
+			Name          string            `json:"name"`
+			DisplayName   string            `json:"display_name"`
+			Type          string            `json:"type"`
+			BaseURL       string            `json:"base_url,omitempty"`
+			Model         string            `json:"model,omitempty"`
+			ModelMappings map[string]string `json:"model_mappings,omitempty"`
+			ModelNames    map[string]string `json:"model_names,omitempty"`
+			EnvKeys       []string          `json:"env_keys,omitempty"`
+			Configured    bool              `json:"configured"`
 		}
 
 		var result []providerJSON
 		for _, p := range cc.Cfg.Providers {
-			configured := true
-			if p.NeedsAPIKey() && p.GetAPIKey() == "" {
-				configured = false
-			}
-
-			model := p.EffectiveModel()
-
 			result = append(result, providerJSON{
-				Name:        p.Name,
-				DisplayName: p.DisplayName,
-				Type:        p.Type,
-				BaseURL:     p.BaseURL,
-				Model:       model,
-				Configured:  configured,
+				Name:          p.Name,
+				DisplayName:   p.DisplayName,
+				Type:          p.Type,
+				BaseURL:       p.BaseURL,
+				Model:         p.EffectiveModel(),
+				ModelMappings: p.ModelMappings,
+				ModelNames:    p.ModelNames,
+				EnvKeys:       envKeys(p),
+				Configured:    providerConfigured(p),
 			})
 		}
 
@@ -79,13 +79,7 @@ func runList(cmd *cobra.Command, args []string) error {
 	ui.Log("\n%s (%d):\n", ui.Bold("Available Providers"), len(cc.Cfg.Providers))
 
 	for _, p := range cc.Cfg.Providers {
-		// Check if configured
-		configured := true
-		if p.NeedsAPIKey() && p.GetAPIKey() == "" {
-			configured = false
-		}
-
-		ui.ListItem(configured, "%s", ui.Yellow(p.Name))
+		ui.ListItem(providerConfigured(p), "%s", ui.Yellow(p.Name))
 
 		if p.DisplayName != "" && p.DisplayName != p.Name {
 			ui.Dim("          %s\n", p.DisplayName)
@@ -98,6 +92,12 @@ func runList(cmd *cobra.Command, args []string) error {
 		model := p.EffectiveModel()
 		if model != "" {
 			ui.Dim("          Model: %s\n", model)
+		}
+		if pairs := tierPairs(p.ModelMappings); len(pairs) > 0 {
+			ui.Dim("          Tiers: %s\n", strings.Join(pairs, ", "))
+		}
+		if keys := envKeys(p); len(keys) > 0 {
+			ui.Dim("          Env:   %s\n", strings.Join(keys, ", "))
 		}
 	}
 

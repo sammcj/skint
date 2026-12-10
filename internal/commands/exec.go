@@ -17,93 +17,73 @@ func NewExecCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "exec <command> [args...]",
 		Short: "Execute a command with provider environment",
-		Long: `Execute any command with the configured provider's environment variables set.
+		Long: `Execute any command with the default provider's environment variables set.
 
 This allows you to run any command (not just Claude) with the provider's
-API keys and endpoints configured in the environment.`,
+API keys and endpoints configured in the environment. With no default
+provider (or "native"), provider variables are removed instead, matching
+'skint env'. Skint flags go before the command name.`,
 		Example: `  skint exec claude --continue
   skint exec claude --dangerously-skip-permissions
   skint exec env | grep ANTHROPIC
   skint exec /bin/bash -c "echo \$ANTHROPIC_BASE_URL"`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: runExec,
-		// Disable flag parsing so all flags are passed to the command
-		DisableFlagParsing: true,
 	}
-
+	// Everything from the command name on belongs to that command.
+	cmd.Flags().SetInterspersed(false)
 	return cmd
 }
 
 func runExec(cmd *cobra.Command, args []string) error {
 	cc := GetContext(cmd)
 
-	if len(args) == 0 {
-		return fmt.Errorf("no command specified")
-	}
-
-	// Get the default provider or the one specified
-	providerName := cc.Cfg.DefaultProvider
-	if providerName == "" {
-		if len(cc.Cfg.Providers) == 0 {
-			return fmt.Errorf("no providers configured. Run 'skint config' to add one")
-		}
-		if len(cc.Cfg.Providers) == 1 {
-			providerName = cc.Cfg.Providers[0].Name
-		} else {
-			return fmt.Errorf("no default provider set and multiple providers configured. Use 'skint use <provider>' or set a default")
-		}
-	}
-
-	// Resolve provider config and load API key
-	p, err := cc.ResolveProvider(providerName)
+	env, label, err := execEnviron(cc, os.Environ())
 	if err != nil {
 		return err
 	}
 
-	// Convert to provider interface
-	provider, err := providers.FromConfig(p)
-	if err != nil {
-		return fmt.Errorf("failed to create provider %s: %w", providerName, err)
-	}
-
-	// Build environment -- remove conflicting vars first
-	env := launcher.FilterEnvVars(os.Environ(), launcher.ConflictingEnvVars...)
-
-	// Add provider-specific variables
-	providerVars := provider.GetEnvVars()
-	for key, value := range providerVars {
-		env = append(env, fmt.Sprintf("%s=%s", key, value))
-	}
-
-	// Show banner if enabled
 	if !cc.Cfg.NoBanner && !cc.Quiet {
-		ui.Log("Executing with %s", ui.Green(provider.DisplayName()))
+		ui.Log("Executing with %s", ui.Green(label))
 	}
 
-	// Get the command to execute
 	command := args[0]
-	commandArgs := args[1:]
-
-	// If the command is "claude", check if it exists
 	if command == "claude" {
-		_, err := exec.LookPath("claude")
-		if err != nil {
-			return fmt.Errorf("claude command not found. Please install Claude Code: https://claude.ai/install.sh")
+		if err := launcher.CheckClaude(); err != nil {
+			return err
 		}
 	}
 
-	// Execute the command
-	execCmd := exec.Command(command, commandArgs...)
+	execCmd := exec.Command(command, args[1:]...)
 	execCmd.Env = env
 	execCmd.Stdin = os.Stdin
 	execCmd.Stdout = os.Stdout
 	execCmd.Stderr = os.Stderr
 
 	if err := execCmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			os.Exit(exitErr.ExitCode())
 		}
 		return err
 	}
 	return nil
+}
+
+// execEnviron builds the child environment for the default provider. An empty
+// default_provider means native, as it does for 'skint env'.
+func execEnviron(cc *CmdContext, base []string) (env []string, label string, err error) {
+	name := cc.Cfg.DefaultProvider
+	if name == "" || name == "native" {
+		return launcher.NativeEnviron(base, launcher.EnvExtras(cc.Cfg)), "native Anthropic", nil
+	}
+
+	p, err := cc.ResolveProvider(name)
+	if err != nil {
+		return nil, "", err
+	}
+	provider, err := providers.FromConfig(p)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create provider %s: %w", name, err)
+	}
+	return launcher.ProviderEnviron(base, provider, launcher.EnvExtras(cc.Cfg)), provider.DisplayName(), nil
 }

@@ -1,235 +1,141 @@
 #!/usr/bin/env bash
-# Skint Installation Script
-# Supports macOS and Linux
-
+# Installs the skint binary from a GitHub release, verifying its SHA-256
+# checksum. Falls back to building from source when no release binary exists
+# for the platform or the download fails.
+#
+# Environment:
+#   VERSION      release tag to install (default: latest), e.g. v1.4.0
+#   INSTALL_DIR  install directory (default: $SKINT_BIN or ~/.local/bin)
 set -euo pipefail
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+readonly REPO="sammcj/skint"
+readonly VERSION="${VERSION:-latest}"
+# Release binaries CI publishes; keep in sync with build-and-release.yml.
+readonly SUPPORTED_PLATFORMS="linux-amd64 linux-arm64 darwin-arm64"
 
-# Logging
-info() { echo -e "${BLUE}→${NC} $*"; }
-success() { echo -e "${GREEN}✓${NC} $*"; }
-warn() { echo -e "${YELLOW}⚠${NC} $*" >&2; }
-error() { echo -e "${RED}✗${NC} $*" >&2; }
+info() { printf '> %s\n' "${*}"; }
+warn() { printf 'warning: %s\n' "${*}" >&2; }
+die() {
+    printf 'error: %s\n' "${*}" >&2
+    exit 1
+}
 
-# Configuration
-REPO="sammcj/skint"
-VERSION="${VERSION:-latest}"
-INSTALL_DIR="${INSTALL_DIR:-}"
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/skint-install.XXXXXX")
+trap 'rm -rf "${tmp_dir}"' EXIT
 
-# Detect OS and architecture
 detect_platform() {
     local os arch
-
     os=$(uname -s | tr '[:upper:]' '[:lower:]')
     arch=$(uname -m)
-
-    case "$os" in
-        linux) os="linux" ;;
-        darwin) os="darwin" ;;
-        *) error "Unsupported OS: $os"; exit 1 ;;
+    case "${arch}" in
+        x86_64 | amd64) arch="amd64" ;;
+        arm64 | aarch64) arch="arm64" ;;
     esac
-
-    case "$arch" in
-        x86_64|amd64) arch="amd64" ;;
-        arm64|aarch64) arch="arm64" ;;
-        *) error "Unsupported architecture: $arch"; exit 1 ;;
-    esac
-
-    echo "${os}_${arch}"
+    printf '%s-%s\n' "${os}" "${arch}"
 }
 
-# Get latest release version
-get_latest_version() {
-    local version
-    version=$(curl -s "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    if [ -z "$version" ]; then
-        error "Failed to get latest version"
-        exit 1
+# Resolves "latest" to a tag for a source build. Release downloads use the
+# /releases/latest/download redirect instead, which isn't rate limited like the
+# API. Empty output means build the default branch.
+source_tag() {
+    if [[ "${1}" != "latest" ]]; then
+        printf '%s' "${1}"
+        return
     fi
-    echo "$version"
+    curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" |
+        sed -nE 's/.*"tag_name": *"([^"]+)".*/\1/p' | head -n 1 || true
 }
 
-# Download and install
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${1}" | awk '{print $1}'
+    else
+        shasum -a 256 "${1}" | awk '{print $1}'
+    fi
+}
+
+# Returns non-zero when the release can't be downloaded, so the caller can
+# build from source. A checksum mismatch is fatal instead.
 download_and_install() {
-    local version="$1"
-    local platform="$2"
-    local bin_dir="$3"
-
-    # Remove 'v' prefix if present
-    version="${version#v}"
-
-    local filename="skint_${version}_${platform}.tar.gz"
-    local url="https://github.com/${REPO}/releases/download/v${version}/${filename}"
-
-    info "Downloading Skint ${version}..."
-
-    # Create temp directory
-    local tmp_dir
-    tmp_dir=$(mktemp -d)
-    trap "rm -rf $tmp_dir" EXIT
-
-    # Download
-    if ! curl -fsSL "$url" -o "${tmp_dir}/${filename}"; then
-        error "Failed to download from $url"
-        exit 1
+    local tag="${1}" asset="skint-${2}" bin_dir="${3}"
+    local base="https://github.com/${REPO}/releases/download/${tag}"
+    if [[ "${tag}" == "latest" ]]; then
+        base="https://github.com/${REPO}/releases/latest/download"
     fi
 
-    # Extract
-    info "Extracting..."
-    tar -xzf "${tmp_dir}/${filename}" -C "$tmp_dir"
+    info "Downloading ${asset} ${tag}"
+    curl -fsSL "${base}/${asset}" -o "${tmp_dir}/${asset}" || return 1
+    curl -fsSL "${base}/SHA256SUMS" -o "${tmp_dir}/SHA256SUMS" || return 1
 
-    # Install
-    info "Installing to ${bin_dir}..."
-    mkdir -p "$bin_dir"
+    local expected actual
+    expected=$(awk -v f="${asset}" '$2 == f || $2 == "*" f {print $1}' "${tmp_dir}/SHA256SUMS")
+    [[ -n "${expected}" ]] || die "${asset} is not listed in the release's SHA256SUMS"
+    actual=$(sha256 "${tmp_dir}/${asset}")
+    [[ "${actual}" == "${expected}" ]] || die "checksum mismatch for ${asset}: expected ${expected}, got ${actual}"
+    info "Checksum verified"
 
-    if [ -f "${tmp_dir}/skint" ]; then
-        cp "${tmp_dir}/skint" "${bin_dir}/skint"
-        chmod +x "${bin_dir}/skint"
-    else
-        error "Could not find skint binary in archive"
-        exit 1
-    fi
-
-    success "Installed Skint ${version}"
+    mkdir -p "${bin_dir}"
+    chmod 0755 "${tmp_dir}/${asset}"
+    mv -f "${tmp_dir}/${asset}" "${bin_dir}/skint"
 }
 
-# Build from source (fallback)
 build_from_source() {
-    local bin_dir="$1"
+    local tag="${1}" bin_dir="${2}"
+    local src="${tmp_dir}/src"
 
-    info "Building from source..."
+    command -v git >/dev/null 2>&1 || die "git is required to build from source"
+    command -v go >/dev/null 2>&1 || die "Go is required to build from source: https://go.dev/dl/"
 
-    # Check for Go
-    if ! command -v go &>/dev/null; then
-        error "Go is not installed. Please install Go 1.24 or later."
-        exit 1
-    fi
-
-    # Check Go version
-    local go_version
-    go_version=$(go version | awk '{print $3}' | sed 's/go//')
-    if [ "$(printf '%s\n' "1.24" "$go_version" | sort -V | head -n1)" != "1.24" ]; then
-        error "Go 1.24 or later is required (found ${go_version})"
-        exit 1
-    fi
-
-    # Create temp directory
-    local tmp_dir
-    tmp_dir=$(mktemp -d)
-    trap "rm -rf $tmp_dir" EXIT
-
-    # Clone repo
-    info "Cloning repository..."
-    git clone --depth 1 "https://github.com/${REPO}.git" "${tmp_dir}/skint"
-
-    # Build
-    info "Building..."
-    cd "${tmp_dir}/skint/skint"
-    go build -o "${bin_dir}/skint" ./cmd/skint
-
-    success "Built and installed Skint"
-}
-
-# Get bin directory
-get_bin_dir() {
-    if [ -n "$INSTALL_DIR" ]; then
-        echo "$INSTALL_DIR"
-        return
-    fi
-
-    # Check SKINT_BIN env var
-    if [ -n "${SKINT_BIN:-}" ]; then
-        echo "$SKINT_BIN"
-        return
-    fi
-
-    # Default based on OS
-    if [ "$(uname -s)" = "Darwin" ]; then
-        echo "$HOME/bin"
+    info "Building ${tag:-the default branch} from source"
+    if [[ -n "${tag}" ]]; then
+        git clone --quiet --depth 1 --branch "${tag}" "https://github.com/${REPO}.git" "${src}"
     else
-        echo "$HOME/.local/bin"
+        git clone --quiet --depth 1 "https://github.com/${REPO}.git" "${src}"
     fi
+
+    # No Go version check: go build fetches the toolchain go.mod asks for
+    mkdir -p "${bin_dir}"
+    go build -C "${src}" -ldflags "-s -w -X main.version=${tag#v}" -o "${bin_dir}/skint" .
 }
 
-# Check PATH
 check_path() {
-    local bin_dir="$1"
-
-    if [[ ":$PATH:" != *":${bin_dir}:"* ]]; then
-        warn "'$bin_dir' is not in your PATH"
-        echo
-        info "Add it to your shell profile:"
-
-        local shell_rc="$HOME/.bashrc"
-        if [ -n "${ZSH_VERSION:-}" ] || [ "${SHELL##*/}" = "zsh" ]; then
-            shell_rc="$HOME/.zshrc"
-        elif [ "${SHELL##*/}" = "fish" ]; then
-            echo "  fish_add_path $bin_dir"
-            return
-        fi
-
-        echo "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> $shell_rc"
-        echo "  source $shell_rc"
-    fi
+    local bin_dir="${1}"
+    [[ ":${PATH}:" == *":${bin_dir}:"* ]] && return
+    warn "${bin_dir} is not in your PATH. Add it to your shell profile:"
+    printf "  export PATH=\"%s:\$PATH\"\n" "${bin_dir}"
 }
 
-# Main installation
 main() {
-    echo
-    echo "  ____ _       _   _"
-    echo " / ___| | ___ | |_| |__   ___ _ __"
-    echo "| |   | |/ _ \\| __| '_ \\ / _ \\ '__|"
-    echo "| |___| | (_) | |_| | | |  __/ |"
-    echo " \\____|_|\\___/ \\__|_| |_|\\___|_|"
-    echo
+    cat <<'EOF'
+     _    _       _
+ ___| | _(_)_ __ | |_
+/ __| |/ / | '_ \| __|
+\__ \   <| | | | | |_
+|___/_|\_\_|_| |_|\__|
 
-    info "Installing Skint..."
-    echo
+EOF
 
-    # Detect platform
+    local platform bin_dir tag
     platform=$(detect_platform)
-    info "Platform: $platform"
+    bin_dir="${INSTALL_DIR:-${SKINT_BIN:-${HOME}/.local/bin}}"
 
-    # Get bin directory
-    bin_dir=$(get_bin_dir)
-    info "Install directory: $bin_dir"
-    echo
-
-    # Get version
-    if [ "$VERSION" = "latest" ]; then
-        version=$(get_latest_version)
-    else
-        version="$VERSION"
+    tag="${VERSION}"
+    if [[ "${tag}" != "latest" && "${tag}" != v* ]]; then
+        tag="v${tag}"
     fi
-    info "Version: $version"
+    info "Platform: ${platform}, version: ${tag}, install directory: ${bin_dir}"
 
-    # Try to download binary, fallback to building from source
-    if ! download_and_install "$version" "$platform" "$bin_dir" 2>/dev/null; then
-        warn "Binary download failed, building from source..."
-        build_from_source "$bin_dir"
+    if [[ " ${SUPPORTED_PLATFORMS} " != *" ${platform} "* ]]; then
+        warn "no release binary for ${platform} (available: ${SUPPORTED_PLATFORMS})"
+        build_from_source "$(source_tag "${tag}")" "${bin_dir}"
+    elif ! download_and_install "${tag}" "${platform}" "${bin_dir}"; then
+        warn "release download failed"
+        build_from_source "$(source_tag "${tag}")" "${bin_dir}"
     fi
 
-    echo
-    success "Skint installation complete!"
-    echo
-
-    # Check PATH
-    check_path "$bin_dir"
-    echo
-
-    # Next steps
-    info "Next steps:"
-    echo "  skint config      # Configure a provider"
-    echo "  skint use native  # Use Claude with native Anthropic"
-    echo "  skint --help      # View all commands"
-    echo
+    info "Installed $("${bin_dir}/skint" --version 2>/dev/null || printf 'skint')"
+    check_path "${bin_dir}"
+    printf '\nRun skint to configure a provider, or skint --help for all commands.\n'
 }
 
-# Run
-main "$@"
+main

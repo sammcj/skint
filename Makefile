@@ -1,7 +1,7 @@
-.PHONY: all build test clean install lint fmt coverage
+.PHONY: all build test clean install lint fmt coverage deps build-all release
 
 BINARY_NAME=skint
-VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+VERSION=$(patsubst v%,%,$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev"))
 LDFLAGS=-ldflags "-s -w -X main.version=${VERSION}"
 
 all: build
@@ -13,7 +13,7 @@ test:
 	go test -v ./...
 
 clean:
-	rm -f ${BINARY_NAME}
+	rm -rf ${BINARY_NAME} dist
 	go clean
 
 install: build
@@ -22,10 +22,10 @@ install: build
 
 lint:
 	golangci-lint run ./...
-	gofmt -w -s .
+	@test -z "$$(gofmt -l -s .)" || { gofmt -l -s .; echo "run 'make fmt'"; exit 1; }
 
 fmt:
-	go fmt ./...
+	gofmt -w -s .
 
 coverage:
 	go test -coverprofile=coverage.out ./...
@@ -35,15 +35,13 @@ deps:
 	go mod download
 	go mod tidy
 
-# Cross-compilation
+# Cross-compile the binaries CI releases, with the same names. Keep the platform
+# list in sync with .github/workflows/build-and-release.yml and scripts/install.sh.
 build-all:
 	mkdir -p dist
-	GOOS=darwin GOARCH=arm64 go build ${LDFLAGS} -o dist/${BINARY_NAME}_darwin_arm64 .
-	GOOS=linux GOARCH=amd64 go build ${LDFLAGS} -o dist/${BINARY_NAME}_linux_amd64 .
-	GOOS=linux GOARCH=arm64 go build ${LDFLAGS} -o dist/${BINARY_NAME}_linux_arm64 .
+	GOOS=darwin GOARCH=arm64 go build ${LDFLAGS} -o dist/${BINARY_NAME}-darwin-arm64 .
+	GOOS=linux GOARCH=amd64 go build ${LDFLAGS} -o dist/${BINARY_NAME}-linux-amd64 .
+	GOOS=linux GOARCH=arm64 go build ${LDFLAGS} -o dist/${BINARY_NAME}-linux-arm64 .
 
 release: build-all
-	cd dist && \
-	tar czf ${BINARY_NAME}_${VERSION}_darwin_arm64.tar.gz ${BINARY_NAME}_darwin_arm64 && \
-	tar czf ${BINARY_NAME}_${VERSION}_linux_amd64.tar.gz ${BINARY_NAME}_linux_amd64 && \
-	tar czf ${BINARY_NAME}_${VERSION}_linux_arm64.tar.gz ${BINARY_NAME}_linux_arm64 && \
+	cd dist && shasum -a 256 ${BINARY_NAME}-* > SHA256SUMS

@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -58,29 +60,6 @@ func ListItem(checked bool, format string, a ...interface{}) {
 	fmt.Fprintf(os.Stderr, format+"\n", a...)
 }
 
-// Prompt prints a prompt and returns user input
-func Prompt(message, defaultValue string) string {
-	promptText := message
-	if defaultValue != "" {
-		promptText = fmt.Sprintf("%s [%s]", message, defaultValue)
-	}
-
-	if Colors.Enabled {
-		Colors.Cyan.Fprintf(os.Stderr, "%s: ", promptText)
-	} else {
-		fmt.Fprintf(os.Stderr, "%s: ", promptText)
-	}
-
-	var response string
-	_, _ = fmt.Scanln(&response)
-
-	if response == "" && defaultValue != "" {
-		return defaultValue
-	}
-
-	return response
-}
-
 // Confirm asks for yes/no confirmation
 func Confirm(message string, defaultYes bool) bool {
 	hint := "[y/N]"
@@ -119,10 +98,17 @@ func ConfirmDanger(action, phrase string) bool {
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintf(os.Stderr, "Type %s to confirm: ", Bold(phrase))
 
-	var response string
-	_, _ = fmt.Scanln(&response)
+	return readPhrase(os.Stdin, phrase)
+}
 
-	return response == phrase
+// readPhrase reads one whole line, so a phrase containing spaces can match
+// (fmt.Scanln stops at the first space).
+func readPhrase(r io.Reader, phrase string) bool {
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return false
+	}
+	return strings.TrimSpace(line) == phrase
 }
 
 // Spinner is a loading spinner
@@ -188,45 +174,6 @@ func (s *Spinner) Stop(success bool) {
 	}
 }
 
-// Table prints a simple table
-func Table(headers []string, rows [][]string) {
-	// Calculate column widths
-	widths := make([]int, len(headers))
-	for i, h := range headers {
-		widths[i] = len(h)
-	}
-
-	for _, row := range rows {
-		for i, cell := range row {
-			if i < len(widths) && len(cell) > widths[i] {
-				widths[i] = len(cell)
-			}
-		}
-	}
-
-	// Print headers
-	for i, h := range headers {
-		fmt.Fprintf(os.Stderr, "%-*s  ", widths[i], Bold(h))
-	}
-	fmt.Fprintln(os.Stderr)
-
-	// Print separator
-	for i := range headers {
-		fmt.Fprintf(os.Stderr, "%-*s  ", widths[i], strings.Repeat("-", widths[i]))
-	}
-	fmt.Fprintln(os.Stderr)
-
-	// Print rows
-	for _, row := range rows {
-		for i, cell := range row {
-			if i < len(widths) {
-				fmt.Fprintf(os.Stderr, "%-*s  ", widths[i], cell)
-			}
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
 // MaskKey masks an API key for display.
 // For short keys (12 chars or fewer), only asterisks are shown to avoid
 // revealing most of the key.
@@ -238,31 +185,6 @@ func MaskKey(key string) string {
 		return "****"
 	}
 	return key[:4] + "****" + key[len(key)-4:]
-}
-
-// ErrorWithContext prints a detailed error with context
-func ErrorWithContext(code, message, context, cause, solution string) {
-	fmt.Fprintln(os.Stderr)
-
-	if Colors.Enabled {
-		Colors.Red.Fprint(os.Stderr, Bold("ERROR"))
-		Dim(" [%s] ", code)
-		Colors.Red.Fprintln(os.Stderr, Bold(message))
-	} else {
-		fmt.Fprintf(os.Stderr, "ERROR [%s] %s\n", code, message)
-	}
-
-	Dim("  Context:  %s\n", context)
-	Dim("  Cause:    %s\n", cause)
-
-	if Colors.Enabled {
-		Colors.Cyan.Fprint(os.Stderr, "  Fix:      ")
-		fmt.Fprintln(os.Stderr, solution)
-	} else {
-		fmt.Fprintf(os.Stderr, "  Fix:      %s\n", solution)
-	}
-
-	fmt.Fprintln(os.Stderr)
 }
 
 // NextSteps prints suggested next steps
